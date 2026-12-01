@@ -119,6 +119,14 @@ impl Store {
     /// and safe against concurrent processes (a single write transaction
     /// serializes migration).
     pub fn migrate(&mut self) -> Result<usize, Error> {
+        // Fast path: an up-to-date cache needs no write lock. Every open runs
+        // this, so taking the lock here would serialize concurrent readers.
+        let version = user_version(&self.db)?;
+        if version >= MIGRATIONS.len() {
+            return Ok(version);
+        }
+        // Re-read the version under the lock, since another process may have
+        // migrated in the meantime.
         transaction(&self.db, |db| {
             let mut version = user_version(db)?;
             while version < MIGRATIONS.len() {
@@ -445,6 +453,23 @@ mod tests {
 
         // Newest first; `a` and `d` tie on time, so the larger id comes first.
         assert_eq!(ids(&store, &repo), vec![c.0, d.0, a.0, b.0]);
+    }
+
+    #[test]
+    fn open_writer_skips_write_lock_when_migrated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(DB_FILE);
+        open_writer(&path).unwrap();
+
+        // Another process holds the write lock.
+        let other = sql::Connection::open(&path).unwrap();
+        other.execute("BEGIN IMMEDIATE").unwrap();
+
+        // Opening an up-to-date cache does not wait for it.
+        let start = std::time::Instant::now();
+        open_writer(&path).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        other.execute("ROLLBACK").unwrap();
     }
 
     #[test]
