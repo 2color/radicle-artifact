@@ -1033,7 +1033,7 @@ where
     /// Ensure every cached release for this repo matches the COB's current git
     /// tips, re-materializing only the objects whose tips changed and pruning removed
     /// ones. Cheap in steady state: one ref walk plus token comparisons.
-    fn refresh_repo(&self, cache: &cache::Store) -> Result<(), CacheOpError> {
+    pub(crate) fn refresh_repo(&self, cache: &cache::Store) -> Result<(), CacheOpError> {
         let repo_id = self.repo.id();
         let current = self
             .repo
@@ -3632,6 +3632,171 @@ mod test {
 
         // The index refreshes each repo before querying, so the write shows up.
         assert_eq!(index.locations_by_cid(&cid).unwrap().len(), 2);
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn index_cached_locations_skip_refresh() {
+        let test::setup::NodeWithRepo { node, repo } = test::setup::NodeWithRepo::default();
+        let repo2 = init_repo(&node, "beta");
+        let cid = test_cid(1);
+        let a = Url::parse("https://a.example.com/x").unwrap();
+        let b = Url::parse("https://b.example.com/x").unwrap();
+
+        let oid1 = commit(&repo.backend, "r1");
+        let id = {
+            let mut releases = Releases::open(&*repo).unwrap();
+            let mut r = releases.create(oid1, None, &node.signer).unwrap();
+            r.register_artifact(cid, "one".into(), &node.signer)
+                .unwrap();
+            r.add_location(cid, a.clone(), &node.signer).unwrap();
+            *r.id()
+        };
+        let oid2 = commit(&repo2.backend, "r2");
+        {
+            let mut releases = Releases::open(&repo2).unwrap();
+            let mut r = releases.create(oid2, None, &node.signer).unwrap();
+            r.register_artifact(cid, "two".into(), &node.signer)
+                .unwrap();
+            r.add_location(cid, b.clone(), &node.signer).unwrap();
+        }
+
+        let (_tmp, index) = open_index(&node.storage);
+
+        // Nothing has been read through the cache yet.
+        assert!(index.cached_locations_by_cid(&cid).unwrap().is_empty());
+
+        // A refreshing lookup fills the cache; the cached one then agrees.
+        let mut walked = index.locations_by_cid(&cid).unwrap();
+        let mut cached = index.cached_locations_by_cid(&cid).unwrap();
+        walked.sort_by_key(|l| l.url.clone());
+        cached.sort_by_key(|l| l.url.clone());
+        assert_eq!(cached, walked);
+        assert_eq!(cached.len(), 2);
+
+        // A write that bypasses the cache is not seen until the next refresh.
+        {
+            let mut releases = Releases::open(&*repo).unwrap();
+            releases
+                .get_mut(&id)
+                .unwrap()
+                .add_location(
+                    cid,
+                    Url::parse("https://c.example.com/x").unwrap(),
+                    &node.signer,
+                )
+                .unwrap();
+        }
+        assert_eq!(index.cached_locations_by_cid(&cid).unwrap().len(), 2);
+        assert_eq!(index.locations_by_cid(&cid).unwrap().len(), 3);
+        assert_eq!(index.cached_locations_by_cid(&cid).unwrap().len(), 3);
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn index_sweep_refreshes_and_prunes_repos() {
+        let test::setup::NodeWithRepo { node, repo } = test::setup::NodeWithRepo::default();
+        let repo2 = init_repo(&node, "beta");
+        let cid = test_cid(1);
+        for (r, name) in [(&*repo, "one"), (&repo2, "two")] {
+            let oid = commit(&r.backend, name);
+            let mut releases = Releases::open(r).unwrap();
+            let mut release = releases.create(oid, None, &node.signer).unwrap();
+            release
+                .register_artifact(cid, name.into(), &node.signer)
+                .unwrap();
+            let url = Url::parse(&format!("https://{name}.example.com/x")).unwrap();
+            release.add_location(cid, url, &node.signer).unwrap();
+        }
+
+        let (_tmp, index) = open_index(&node.storage);
+
+        // A sweep fills the cache for every repository.
+        let sweep = index.sweep().unwrap();
+        assert_eq!((sweep.refreshed, sweep.failed, sweep.pruned), (2, 0, 0));
+        assert_eq!(index.cached_locations_by_cid(&cid).unwrap().len(), 2);
+
+        // A repository removed from storage is pruned from the cache.
+        repo2.remove().unwrap();
+        let sweep = index.sweep().unwrap();
+        assert_eq!((sweep.refreshed, sweep.failed, sweep.pruned), (1, 0, 1));
+        let cached = index.cached_locations_by_cid(&cid).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].repo, repo.id);
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn index_refresh_updates_one_repo() {
+        let test::setup::NodeWithRepo { node, repo } = test::setup::NodeWithRepo::default();
+        let cid = test_cid(1);
+        let oid = commit(&repo.backend, "r1");
+        {
+            let mut releases = Releases::open(&*repo).unwrap();
+            let mut r = releases.create(oid, None, &node.signer).unwrap();
+            r.register_artifact(cid, "one".into(), &node.signer)
+                .unwrap();
+            r.add_location(
+                cid,
+                Url::parse("https://a.example.com/x").unwrap(),
+                &node.signer,
+            )
+            .unwrap();
+        }
+
+        let (_tmp, index) = open_index(&node.storage);
+        assert!(index.cached_locations_by_cid(&cid).unwrap().is_empty());
+        index.refresh(repo.id).unwrap();
+        assert_eq!(index.cached_locations_by_cid(&cid).unwrap().len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn index_cached_locations_fail_without_cache() {
+        let test::setup::NodeWithRepo { node, .. } = test::setup::NodeWithRepo::default();
+        let tmp = tempfile::tempdir().unwrap();
+        // A directory cannot be opened as the cache database.
+        let index = crate::discovery::Index::open_cached(&node.storage, tmp.path());
+        assert!(matches!(
+            index.cached_locations_by_cid(&test_cid(1)),
+            Err(crate::discovery::RefreshError::NoCache)
+        ));
+    }
+
+    #[test]
+    fn touches_releases_matches_release_cob_refs() {
+        use std::str::FromStr as _;
+
+        use radicle::git::fmt::RefString;
+        use radicle::storage::RefUpdate;
+
+        use crate::TYPENAME;
+
+        let update = |name: &str| RefUpdate::Created {
+            name: RefString::try_from(name).unwrap(),
+            oid: Oid::from_str("0000000000000000000000000000000000000001").unwrap(),
+        };
+        let nid = "z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp";
+        let release = update(&format!(
+            "refs/namespaces/{nid}/refs/cobs/{}/0000000000000000000000000000000000000002",
+            *TYPENAME
+        ));
+        let issue = update(&format!(
+            "refs/namespaces/{nid}/refs/cobs/xyz.radicle.issue/0000000000000000000000000000000000000002"
+        ));
+        let branch = update(&format!("refs/namespaces/{nid}/refs/heads/main"));
+        let RefUpdate::Created { name, oid } = release.clone() else {
+            unreachable!()
+        };
+        let skipped = RefUpdate::Skipped { name, oid };
+
+        assert!(crate::discovery::touches_releases(&[
+            branch.clone(),
+            release
+        ]));
+        assert!(!crate::discovery::touches_releases(&[branch, issue]));
+        assert!(!crate::discovery::touches_releases(&[skipped]));
+        assert!(!crate::discovery::touches_releases(&[]));
     }
 
     #[test]

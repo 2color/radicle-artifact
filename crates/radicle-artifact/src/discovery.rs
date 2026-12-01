@@ -54,12 +54,59 @@ use radicle::cob;
 use radicle::identity::Did;
 use radicle::node::NodeId;
 use radicle::prelude::{ReadRepository, ReadStorage, RepoId};
+use radicle::storage::RefUpdate;
 use serde::Serialize;
 use url::Url;
 
 #[cfg(feature = "sqlite")]
 use crate::cache;
-use crate::{Cid, Release, ReleaseId, Releases};
+use crate::{Cid, Release, ReleaseId, Releases, TYPENAME};
+
+/// Whether any of `updated` changed a release COB ref, i.e. whether a fetch
+/// that updated these refs can have changed a repository's releases.
+pub fn touches_releases(updated: &[RefUpdate]) -> bool {
+    let needle = format!("/cobs/{}/", *TYPENAME);
+    updated.iter().any(|update| match update {
+        RefUpdate::Updated { name, .. }
+        | RefUpdate::Created { name, .. }
+        | RefUpdate::Deleted { name, .. } => name.as_str().contains(&needle),
+        // A skipped ref did not change.
+        RefUpdate::Skipped { .. } => false,
+    })
+}
+
+/// What a [`Index::sweep`] did.
+#[cfg(feature = "sqlite")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Sweep {
+    /// Repositories whose cache is now up to date.
+    pub refreshed: usize,
+    /// Repositories that failed to refresh; logged and skipped.
+    pub failed: usize,
+    /// Repositories removed from the cache because they left storage.
+    pub pruned: usize,
+}
+
+/// Why [`Index::refresh`] or another cache operation failed.
+#[cfg(feature = "sqlite")]
+#[derive(Debug, thiserror::Error)]
+pub enum RefreshError {
+    /// The index was opened without a usable cache.
+    #[error("no artifact cache is open")]
+    NoCache,
+    /// Storage could not be enumerated.
+    #[error(transparent)]
+    Storage(#[from] radicle::storage::Error),
+    /// The repository could not be opened.
+    #[error(transparent)]
+    Repository(#[from] radicle::storage::RepositoryError),
+    /// The release COBs could not be read from git.
+    #[error(transparent)]
+    Store(#[from] cob::store::Error),
+    /// The cache or the COB refs could not be read or written.
+    #[error("artifact cache: {0}")]
+    Cache(String),
+}
 
 /// A discovery location for a CID, with the repository and release it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -149,6 +196,33 @@ where
         Ok(out)
     }
 
+    /// Every discovery location for `cid` recorded in the cache, without
+    /// refreshing any repository.
+    ///
+    /// One indexed query, so its cost does not grow with the number of
+    /// repositories. The result is only as fresh as the cache: a release
+    /// fetched or changed since its repository was last read through a cached
+    /// [`Releases`] is missing or stale.
+    ///
+    /// Without a usable cache, this fails rather than walk repositories, so a
+    /// caller such as a public endpoint keeps its cost bounded.
+    #[cfg(feature = "sqlite")]
+    pub fn cached_locations_by_cid(&self, cid: &Cid) -> Result<Vec<Location>, RefreshError> {
+        let cache = self.cache.as_ref().ok_or(RefreshError::NoCache)?;
+        let rows = cache
+            .locations_by_cid(cid)
+            .map_err(|err| RefreshError::Cache(err.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|(repo, release_id, did, url)| Location {
+                repo,
+                release_id,
+                did,
+                url,
+            })
+            .collect())
+    }
+
     /// Every release containing `cid` across all repositories. Same refresh and
     /// skip-on-error semantics as [`Self::locations_by_cid`].
     pub fn releases_by_cid(&self, cid: &Cid) -> Result<Vec<ReleaseMatch>, radicle::storage::Error> {
@@ -191,6 +265,73 @@ where
                 release,
             })
             .collect())
+    }
+
+    /// Bring the cache for `rid` up to date with git.
+    ///
+    /// Call this when a repository's release refs change (e.g. on a node
+    /// `RefsFetched` event that [`touches_releases`]), so that
+    /// [`Self::cached_locations_by_cid`] reflects it.
+    #[cfg(feature = "sqlite")]
+    pub fn refresh(&self, rid: RepoId) -> Result<(), RefreshError> {
+        let cache = self.cache.as_ref().ok_or(RefreshError::NoCache)?;
+        let repo = self.storage.repository(rid)?;
+        Releases::open(&repo)?
+            .refresh_repo(cache)
+            .map_err(|err| match err {
+                crate::CacheOpError::Store(err) => RefreshError::Store(err),
+                crate::CacheOpError::Cache(msg) => RefreshError::Cache(msg),
+            })
+    }
+
+    /// Refresh the cache for every repository in storage, and remove the
+    /// cached rows of repositories that are no longer in storage.
+    ///
+    /// Catches up on whatever [`Self::refresh`] missed: changes made while no
+    /// one listened for node events, and removed repositories, for which the
+    /// node emits no event. A repository that fails to refresh is logged and
+    /// skipped; only failing to enumerate storage, or a missing cache, is fatal.
+    #[cfg(feature = "sqlite")]
+    pub fn sweep(&self) -> Result<Sweep, RefreshError> {
+        let cache = self.cache.as_ref().ok_or(RefreshError::NoCache)?;
+        let stored: std::collections::BTreeSet<RepoId> = self
+            .storage
+            .repositories()?
+            .into_iter()
+            .map(|info| info.rid)
+            .collect();
+
+        let mut sweep = Sweep::default();
+        for rid in &stored {
+            match self.refresh(*rid) {
+                Ok(()) => sweep.refreshed += 1,
+                Err(err) => {
+                    log::warn!(target: "artifact", "skipping repo {rid}: {err}");
+                    sweep.failed += 1;
+                }
+            }
+        }
+
+        let cached = cache
+            .repos()
+            .map_err(|err| RefreshError::Cache(err.to_string()))?;
+        for rid in cached.iter().filter(|rid| !stored.contains(rid)) {
+            // Check storage again: the repository may have arrived during the
+            // sweep, and another process may have cached it since.
+            match self.storage.contains(rid) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(err) => {
+                    log::warn!(target: "artifact", "cannot check repo {rid}; not pruning: {err}");
+                    continue;
+                }
+            }
+            match cache.remove_repo(rid) {
+                Ok(()) => sweep.pruned += 1,
+                Err(err) => log::warn!(target: "artifact", "cannot prune repo {rid}: {err}"),
+            }
+        }
+        Ok(sweep)
     }
 
     /// Build a per-repo [`Releases`] handle, sharing the cache when present.

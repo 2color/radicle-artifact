@@ -310,6 +310,54 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Every repository with cached rows.
+    pub fn repos(&self) -> Result<Vec<RepoId>, Error> {
+        let stmt = self
+            .db
+            .prepare("SELECT repo FROM releases UNION SELECT repo FROM locations")?;
+        let mut out = Vec::new();
+        for row in stmt.into_iter() {
+            let repo = row?.try_read::<&str, _>("repo")?.to_owned();
+            out.push(RepoId::from_str(&repo).map_err(|e| Error::Parse(format!("repo: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    /// Remove every cached row for a repository.
+    pub fn remove_repo(&self, repo: &RepoId) -> Result<(), Error> {
+        transaction(&self.db, |db| {
+            for table in ["releases", "locations"] {
+                let mut stmt = db.prepare(format!("DELETE FROM {table} WHERE repo = ?1"))?;
+                stmt.bind((1, sql::Value::String(repo.to_string())))?;
+                stmt.next()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// All `(repo, release, contributor, url)` locations for `cid` across
+    /// every repository, served by `ix_locations_cid`.
+    pub fn locations_by_cid(&self, cid: &Cid) -> Result<Vec<(RepoId, ReleaseId, Did, Url)>, Error> {
+        let mut stmt = self.db.prepare(
+            "SELECT repo, release, did, url FROM locations
+             WHERE cid = ?1 AND url <> ''",
+        )?;
+        stmt.bind((1, sql::Value::String(cid.to_string())))?;
+        let mut out = Vec::new();
+        for row in stmt.into_iter() {
+            let row = row?;
+            let repo = RepoId::from_str(row.try_read::<&str, _>("repo")?)
+                .map_err(|e| Error::Parse(format!("repo: {e}")))?;
+            let id = parse_release_id(row.try_read::<&str, _>("release")?)?;
+            let did = Did::from_str(row.try_read::<&str, _>("did")?)
+                .map_err(|e| Error::Parse(format!("did: {e}")))?;
+            let url = Url::parse(row.try_read::<&str, _>("url")?)
+                .map_err(|e| Error::Parse(format!("url: {e}")))?;
+            out.push((repo, id, did, url));
+        }
+        Ok(out)
+    }
 }
 
 /// Version of the cached [`Release`] format. Bump it when that format

@@ -23,10 +23,11 @@ use clap::Parser;
 use radicle::identity::{Did, RepoId};
 use radicle::node::{Handle, Node};
 use radicle::prelude::{Profile, ReadStorage};
-use radicle::storage::{git::Repository, RefUpdate};
+use radicle::storage::git::Repository;
+use radicle_artifact::discovery::touches_releases;
 use radicle_artifact::display::human_bytes;
 use radicle_artifact::watch::{fits, wanted, Wanted};
-use radicle_artifact::{Cid, Release, ReleaseId, TYPENAME};
+use radicle_artifact::{Cid, Release, ReleaseId};
 use radicle_artifact_client::{sync::Client, FetchArgs};
 use radicle_artifact_core::keys::EndpointId;
 use radicle_artifact_core::protocol::FetchLocation;
@@ -243,7 +244,7 @@ fn drain(
         }
         match event {
             Ok(radicle::node::Event::RefsFetched { rid, updated, .. }) => {
-                if !touches_artifacts(&updated) {
+                if !touches_releases(&updated) {
                     continue;
                 }
                 if !only.is_empty() && !only.contains(&rid) {
@@ -264,21 +265,6 @@ fn drain(
         }
     }
     Tick::Lost
-}
-
-/// Whether any updated ref belongs to an artifact release COB.
-fn touches_artifacts(updated: &[RefUpdate]) -> bool {
-    let needle = format!("/cobs/{}/", *TYPENAME);
-    updated.iter().any(|u| ref_name(u).contains(&needle))
-}
-
-fn ref_name(update: &RefUpdate) -> &str {
-    match update {
-        RefUpdate::Updated { name, .. }
-        | RefUpdate::Created { name, .. }
-        | RefUpdate::Deleted { name, .. }
-        | RefUpdate::Skipped { name, .. } => name.as_str(),
-    }
 }
 
 /// The repositories a sweep covers: the named ones, else every
