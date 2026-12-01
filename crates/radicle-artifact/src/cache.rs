@@ -37,9 +37,17 @@ const DB_FILE: &str = "artifacts.db";
 
 /// Ordered database migrations. Each entry is applied once, in order, bumping
 /// `PRAGMA user_version`.
+///
+/// Migrations must stay compatible with older binaries sharing this file
+/// (radicle-httpd, radicle-desktop, older CLIs): add tables, columns or
+/// indexes, never change or drop what old queries use. Older binaries ignore a
+/// newer `user_version`, so a breaking change would give them wrong results.
+/// A breaking change gets a new [`DB_FILE`] name instead, since the cache is
+/// rebuildable from git.
 const MIGRATIONS: &[&str] = &[
     include_str!("cache/migrations/1.sql"),
     include_str!("cache/migrations/2.sql"),
+    include_str!("cache/migrations/3.sql"),
 ];
 
 /// A cache error.
@@ -463,5 +471,34 @@ mod tests {
             })
             .unwrap();
         assert_eq!(millis, 20_000);
+    }
+
+    /// The query plan's detail lines for `sql`.
+    fn query_plan(store: &Store, sql: &str) -> String {
+        store
+            .db
+            .prepare(format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .into_iter()
+            .map(|row| row.unwrap().read::<&str, _>("detail").to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn migration_3_indexes_cid_and_heads_lookups() {
+        let store = Store::memory().unwrap().with_migrations().unwrap();
+
+        let plan = query_plan(
+            &store,
+            "SELECT repo, release, did, url FROM locations WHERE cid = 'x'",
+        );
+        assert!(plan.contains("USING INDEX ix_locations_cid"), "{plan}");
+
+        let plan = query_plan(&store, "SELECT id, head FROM releases WHERE repo = 'r'");
+        assert!(
+            plan.contains("USING COVERING INDEX ix_releases_repo_heads"),
+            "{plan}"
+        );
     }
 }
