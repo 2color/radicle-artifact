@@ -91,6 +91,7 @@ pub mod discovery;
 pub mod display;
 pub mod error;
 mod filters;
+pub mod queue;
 pub mod trust;
 pub mod watch;
 

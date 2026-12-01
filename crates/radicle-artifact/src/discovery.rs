@@ -62,6 +62,9 @@ use url::Url;
 use crate::cache;
 use crate::{Cid, Release, ReleaseId, Releases, TYPENAME};
 
+#[cfg(feature = "sqlite")]
+pub mod refresher;
+
 /// Whether any of `updated` changed a release COB ref, i.e. whether a fetch
 /// that updated these refs can have changed a repository's releases.
 pub fn touches_releases(updated: &[RefUpdate]) -> bool {
