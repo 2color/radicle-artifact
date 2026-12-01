@@ -1,12 +1,15 @@
 //! `rad-artifact watch`: keep a node seeding the artifacts its trusted
 //! peers publish.
 //!
-//! The loop has two halves. The Radicle node's event stream says when a
-//! repository's COBs moved, so a newly registered artifact is picked up
-//! within seconds; a full sweep every `--sweep` seconds catches anything
-//! that landed while this process, or the Radicle node, was down. The
-//! sweep runs on a wall-clock deadline rather than on stream silence — a
-//! chatty node must not be able to starve it.
+//! Two threads share the work. A reader thread follows the Radicle node's
+//! event stream and marks a repository dirty when its release COBs move, so
+//! a newly registered artifact is picked up within seconds. The reader does
+//! nothing slow, so it keeps up with the stream: the node drops a subscriber
+//! whose buffer fills, and one fetch can take minutes. The main thread seeds
+//! the dirty repositories. It also runs a full sweep at start, after a lost
+//! stream is regained, and every `--sweep` seconds, to catch anything that
+//! landed while this process, or the Radicle node, was down. The sweep runs
+//! on a wall-clock deadline, so a chatty node cannot starve it.
 //!
 //! It lives in the CLI rather than in `rad-artifact-node` because seeding
 //! an artifact also means Adding a `radiroh://` Location, and that is a
@@ -17,15 +20,18 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use radicle::identity::{Did, RepoId};
-use radicle::node::{Handle, Node};
+use radicle::node::{Event, Handle, LineIter, Node};
 use radicle::prelude::{Profile, ReadStorage};
 use radicle::storage::git::Repository;
 use radicle_artifact::discovery::touches_releases;
 use radicle_artifact::display::human_bytes;
+use radicle_artifact::queue::Queue;
 use radicle_artifact::watch::{fits, wanted, Wanted};
 use radicle_artifact::{Cid, Release, ReleaseId};
 use radicle_artifact_client::{sync::Client, FetchArgs};
@@ -41,6 +47,10 @@ use crate::{
 /// stream drops. Short enough that a node restart is barely noticed,
 /// long enough not to spin when the node stays down.
 const RECONNECT_DELAY: Duration = Duration::from_secs(10);
+
+/// Read timeout on the event stream. A timeout is not an error: the reader
+/// keeps reading. It only bounds how long a dead socket goes unnoticed.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `rad-artifact watch` clap entry.
 #[derive(Parser)]
@@ -92,6 +102,9 @@ pub enum Error {
     /// Failed to announce the COB write after seeding.
     #[error(transparent)]
     Announce(#[from] crate::error::Announce),
+    /// Could not start the thread that reads the node's events.
+    #[error("failed to start the node event reader")]
+    Thread(#[source] std::io::Error),
 }
 
 /// Everything the per-artifact work needs that does not change between
@@ -123,14 +136,6 @@ impl Ctx<'_> {
             eprintln!("{message}");
         }
     }
-}
-
-/// Why the watch loop came back for another sweep.
-enum Tick {
-    /// The sweep interval elapsed with the subscription healthy.
-    Elapsed,
-    /// The subscription could not be opened or dropped mid-stream.
-    Lost,
 }
 
 /// Entry point for `rad-artifact watch`.
@@ -172,41 +177,80 @@ pub fn run(cli: Cli, no_announce: bool, profile: &Profile) -> Result<(), Error> 
         None => eprintln!("Watching for trusted artifacts"),
     }
 
-    // Due immediately, so a fresh start catches up before it waits on
-    // anything. Keeping the deadline outside the loop is what stops a
-    // node that is down from turning `RECONNECT_DELAY` into the sweep
-    // interval: reconnecting does not earn another sweep.
+    let queue = Arc::new(Queue::default());
+
+    // Subscribe before the first sweep, so that sweep covers every change
+    // made before the stream begins. If this fails, the reader asks for
+    // another sweep once it subscribes.
+    let events = subscribe(&node);
+    let (reader, filter) = (queue.clone(), only.clone());
+    thread::Builder::new()
+        .name("rad-artifact-watch-events".into())
+        .spawn(move || listen(&node, events, &filter, &reader))
+        .map_err(Error::Thread)?;
+
+    // Sweep at once, so a fresh start catches up before it waits on
+    // anything. Then sweep on a wall-clock deadline, so a chatty node cannot
+    // starve the sweep.
     let mut next_sweep = Instant::now();
     loop {
-        if Instant::now() >= next_sweep {
-            // A storage read that fails here is a warning: the next sweep
-            // retries, and the event stream keeps working meanwhile.
-            match targets(&only, profile) {
-                Ok(rids) => {
-                    for rid in rids {
-                        process(rid, &ctx, profile);
-                    }
-                }
-                Err(e) => eprintln!("warning: cannot list repositories to watch: {e}"),
-            }
-            // Retry announcements a repository of its own never revisits.
-            flush_announcements(&ctx, profile);
+        let pending = queue.wait(next_sweep);
+        if pending.sweep {
+            // The sweep also covers the dirty repositories taken with it.
+            sweep_all(&only, &ctx, profile);
             next_sweep = Instant::now() + sweep;
-        }
-        // Read events until the sweep falls due, so a silent stream times
-        // out exactly when it is needed.
-        let until_sweep = next_sweep
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_secs(1));
-        let tick = match node.subscribe(until_sweep) {
-            Ok(events) => drain(events, next_sweep, &only, &ctx, profile),
-            Err(e) => {
-                eprintln!("warning: cannot reach the radicle node: {e}");
-                Tick::Lost
+        } else {
+            for rid in pending.repos {
+                match is_seeded(rid, profile) {
+                    Ok(true) => process(rid, &ctx, profile),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("warning: {rid}: {e}"),
+                }
             }
-        };
-        if matches!(tick, Tick::Lost) {
-            std::thread::sleep(RECONNECT_DELAY);
+        }
+    }
+}
+
+/// Seed every watched repository, then retry pending announcements.
+fn sweep_all(only: &BTreeSet<RepoId>, ctx: &Ctx<'_>, profile: &Profile) {
+    // A storage read that fails here is a warning: the next sweep retries,
+    // and the event stream keeps working meanwhile.
+    match targets(only, profile) {
+        Ok(rids) => {
+            for rid in rids {
+                process(rid, ctx, profile);
+            }
+        }
+        Err(e) => eprintln!("warning: cannot list repositories to watch: {e}"),
+    }
+    // Retry announcements a repository of its own never revisits.
+    flush_announcements(ctx, profile);
+}
+
+/// Subscribe to the node's events, or warn and return `None`.
+fn subscribe(node: &Node) -> Option<LineIter<Event>> {
+    node.subscribe(READ_TIMEOUT)
+        .map_err(|e| eprintln!("warning: cannot reach the radicle node: {e}"))
+        .ok()
+}
+
+/// Drain `events`, then resubscribe to the node's events forever whenever the
+/// stream is lost. Each regained stream requests a sweep, to cover the events
+/// missed while it was down. The first sweep covers `events`.
+fn listen(
+    node: &Node,
+    mut events: Option<LineIter<Event>>,
+    only: &BTreeSet<RepoId>,
+    queue: &Queue,
+) -> ! {
+    loop {
+        if let Some(events) = events.take() {
+            drain(events, only, queue);
+        }
+        thread::sleep(RECONNECT_DELAY);
+        events = subscribe(node);
+        if events.is_some() {
+            queue.request_sweep();
         }
     }
 }
@@ -225,46 +269,31 @@ fn flush_announcements(ctx: &Ctx<'_>, profile: &Profile) {
     }
 }
 
-/// Read events until `deadline`, or until the stream drops.
-///
-/// The subscription's read timeout is the time left until `deadline`, so a
-/// silent stream yields `TimedOut` when the next sweep is due. A busy one
-/// never times out, hence the explicit deadline: the tick and the
-/// subscription share one thread, and the tick has to win.
+/// Mark the watched repositories whose release refs changed as dirty, until
+/// the stream ends or fails. Seeding policy is checked when the work is done.
 fn drain(
-    events: impl Iterator<Item = Result<radicle::node::Event, radicle::node::Error>>,
-    deadline: Instant,
+    events: impl IntoIterator<Item = Result<Event, radicle::node::Error>>,
     only: &BTreeSet<RepoId>,
-    ctx: &Ctx<'_>,
-    profile: &Profile,
-) -> Tick {
+    queue: &Queue,
+) {
     for event in events {
-        if Instant::now() >= deadline {
-            return Tick::Elapsed;
-        }
         match event {
-            Ok(radicle::node::Event::RefsFetched { rid, updated, .. }) => {
-                if !touches_releases(&updated) {
-                    continue;
-                }
-                if !only.is_empty() && !only.contains(&rid) {
-                    continue;
-                }
-                match is_seeded(rid, profile) {
-                    Ok(true) => process(rid, ctx, profile),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("warning: {rid}: {e}"),
-                }
+            Ok(Event::RefsFetched { rid, updated, .. })
+                if touches_releases(&updated) && (only.is_empty() || only.contains(&rid)) =>
+            {
+                queue.mark_dirty(rid);
             }
-            Ok(_) => {}
-            Err(radicle::node::Error::TimedOut) => return Tick::Elapsed,
+            Ok(_) | Err(radicle::node::Error::TimedOut) => {}
+            Err(radicle::node::Error::InvalidJson { error, .. }) => {
+                eprintln!("warning: skipping unreadable radicle node event: {error}");
+            }
             Err(e) => {
                 eprintln!("warning: lost the radicle node's event stream: {e}");
-                return Tick::Lost;
+                return;
             }
         }
     }
-    Tick::Lost
+    eprintln!("warning: lost the radicle node's event stream");
 }
 
 /// The repositories a sweep covers: the named ones, else every
@@ -488,7 +517,77 @@ fn parse_size(s: &str) -> Result<u64, String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::str::FromStr as _;
+
+    use radicle::git::fmt::RefString;
+    use radicle::git::Oid;
+    use radicle::storage::RefUpdate;
+    use radicle_artifact::TYPENAME;
+
     use super::*;
+
+    const NID: &str = "z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp";
+
+    fn rid(n: u8) -> RepoId {
+        RepoId::from(Oid::from_sha1([n; 20]))
+    }
+
+    fn fetched(rid: RepoId, cob_type: &str) -> Result<Event, radicle::node::Error> {
+        let name = format!(
+            "refs/namespaces/{NID}/refs/cobs/{cob_type}/0000000000000000000000000000000000000001"
+        );
+        Ok(Event::RefsFetched {
+            remote: radicle::node::NodeId::from_str(NID).unwrap(),
+            rid,
+            updated: vec![RefUpdate::Created {
+                name: RefString::try_from(name).unwrap(),
+                oid: Oid::from_sha1([1; 20]),
+            }],
+        })
+    }
+
+    /// Take the dirty repositories without blocking.
+    fn dirty(queue: &Queue) -> BTreeSet<RepoId> {
+        queue.wait(Instant::now()).repos
+    }
+
+    #[test]
+    fn drain_marks_release_fetches_dirty() {
+        let queue = Queue::default();
+        let release = TYPENAME.to_string();
+        let events = vec![
+            fetched(rid(1), &release),
+            fetched(rid(2), "xyz.radicle.issue"),
+            Err(radicle::node::Error::TimedOut),
+            fetched(rid(1), &release),
+            fetched(rid(3), &release),
+        ];
+        drain(events, &BTreeSet::new(), &queue);
+
+        assert_eq!(dirty(&queue), [rid(1), rid(3)].into());
+    }
+
+    #[test]
+    fn drain_keeps_to_the_named_repositories() {
+        let queue = Queue::default();
+        let release = TYPENAME.to_string();
+        let events = vec![fetched(rid(1), &release), fetched(rid(2), &release)];
+        drain(events, &[rid(2)].into(), &queue);
+
+        assert_eq!(dirty(&queue), [rid(2)].into());
+    }
+
+    #[test]
+    fn drain_stops_when_the_stream_fails() {
+        let queue = Queue::default();
+        let events = vec![
+            Err(radicle::node::Error::EmptyResponse),
+            fetched(rid(1), &TYPENAME.to_string()),
+        ];
+        drain(events, &BTreeSet::new(), &queue);
+
+        assert!(dirty(&queue).is_empty());
+    }
 
     #[test]
     fn plain_counts_and_suffixes_parse() {
