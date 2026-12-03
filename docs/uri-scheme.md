@@ -92,5 +92,5 @@ iroh key. Writers always emit the explicit `radiroh://<endpoint-id>` form.
 To clean up `iroh://` locations from earlier versions under your DID and migrate to the new `radiroh://`, run:
 
 ```
-rad-artifact reconcile --remove-orphaned-self
+rad-artifact reconcile --prune
 ```

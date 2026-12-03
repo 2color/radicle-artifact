@@ -64,7 +64,7 @@ Record, with a reason, that an Artifact should not be used. Anyone can redact, b
 _Avoid_: hide, delete (`delete` removes your ref to a whole Release), revoke.
 
 **Reconcile** (verb):
-Compare the node's Seeded Tags with the `radiroh://` Locations under your DID, add missing Locations, and report Orphaned Locations, Stale Endpoints and Dangling Tags. Removes a Location only when asked (`--remove-orphaned`, `--remove-orphaned-self`).
+Compare the node's Seeded Tags with the `radiroh://` Locations under your DID, add missing Locations, and report Orphaned Locations, Stale Endpoints and Dangling Tags. Removes a Location only when asked (`--remove-orphaned`, `--prune`).
 _Avoid_: sync, repair.
 
 **Watch** (verb):

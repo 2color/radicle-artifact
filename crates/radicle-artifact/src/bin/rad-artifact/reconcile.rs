@@ -10,13 +10,13 @@
 //!   `radiroh://`, which resolves to our current endpoint) location
 //!   under our DID exists for a CID we are *not* seeding. Flagged;
 //!   removed either per-CID via `--remove-orphaned <CID>` or in bulk
-//!   via `--remove-orphaned-self`.
+//!   via `--prune`.
 //! - **StaleEndpoint**: a `radiroh://{other_endpoint}` location under
 //!   our DID — i.e. one of our previous keys, or a malformed/legacy-encoded
 //!   endpoint id that no longer decodes (e.g. a hex host left over from
 //!   a previous encoding). Also catches pre-rename `iroh://` URLs, which
 //!   no longer parse as endpoint URLs. Reported in summary; removed in
-//!   bulk by `--remove-orphaned-self`.
+//!   bulk by `--prune`.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -48,14 +48,18 @@ pub struct Cli {
     /// which the node is no longer seeding. Repeatable.
     #[clap(long = "remove-orphaned", value_name = "CID")]
     pub remove_orphaned: Vec<Cid>,
-    /// Remove every location under our DID that no longer reflects
-    /// what the local node is seeding from its current endpoint:
-    /// both orphaned-self entries (current endpoint, CID not in store)
-    /// and stale-endpoint entries (URL pinned to a previous or
-    /// undecodable endpoint id). Use after reviewing a previous
-    /// `reconcile` run.
-    #[clap(long, conflicts_with = "remove_orphaned")]
-    pub remove_orphaned_self: bool,
+    /// Remove every location under our DID that the running node does
+    /// not serve: both orphaned-self entries (current endpoint, CID not
+    /// seeded) and stale-endpoint entries (any other or undecodable
+    /// endpoint id). Use after a node key change, or after reviewing a
+    /// previous `reconcile` run.
+    // The hidden alias keeps older docs and CHANGELOG entries working.
+    #[clap(
+        long,
+        alias = "remove-orphaned-self",
+        conflicts_with = "remove_orphaned"
+    )]
+    pub prune: bool,
 }
 
 /// Reconcile failures.
@@ -215,7 +219,7 @@ struct ReconcileCtx<'a> {
     endpoint_id: EndpointId,
     local_did: &'a Did,
     remove_orphaned: &'a HashSet<Cid>,
-    remove_orphaned_self: bool,
+    prune: bool,
 }
 
 /// Entry point for `rad-artifact reconcile`.
@@ -257,7 +261,7 @@ pub fn run(cli: Cli, repo_override: Option<RepoId>, profile: &Profile) -> Result
         endpoint_id,
         local_did: &local_did,
         remove_orphaned: &remove_orphaned,
-        remove_orphaned_self: cli.remove_orphaned_self,
+        prune: cli.prune,
     };
     let mut total = RepoReport::default();
     let mut failed: usize = 0;
@@ -398,7 +402,7 @@ fn reconcile_one(
     }
 
     for (release_id, cid, url) in orphaned_self {
-        if ctx.remove_orphaned_self || ctx.remove_orphaned.contains(&cid) {
+        if ctx.prune || ctx.remove_orphaned.contains(&cid) {
             let mut release_mut = releases
                 .get_mut(&release_id)
                 .map_err(|e| Error::Node(node::Error::Find(e)))?;
@@ -426,7 +430,7 @@ fn reconcile_one(
     }
 
     for (release_id, cid, url) in stale_endpoint {
-        if ctx.remove_orphaned_self {
+        if ctx.prune {
             let mut release_mut = releases
                 .get_mut(&release_id)
                 .map_err(|e| Error::Node(node::Error::Find(e)))?;
@@ -473,7 +477,7 @@ fn print_summary(r: &RepoReport) {
     if !r.orphaned_self_skipped.is_empty() {
         eprintln!();
         eprintln!(
-            "Reconcile: {} orphaned-self location(s) left in place — pass --remove-orphaned <CID> (or --remove-orphaned-self for all) to remove:",
+            "Reconcile: {} orphaned-self location(s) left in place — pass --remove-orphaned <CID> (or --prune for all) to remove:",
             r.orphaned_self_skipped.len()
         );
         print_grouped_by_rid(&r.orphaned_self_skipped);
@@ -481,7 +485,7 @@ fn print_summary(r: &RepoReport) {
     if !r.stale_endpoint_skipped.is_empty() {
         eprintln!();
         eprintln!(
-            "Reconcile: {} stale-endpoint location(s) left in place — pass --remove-orphaned-self to remove (also covers orphaned-self):",
+            "Reconcile: {} stale-endpoint location(s) left in place — pass --prune to remove (also covers orphaned-self):",
             r.stale_endpoint_skipped.len()
         );
         print_grouped_by_rid(&r.stale_endpoint_skipped);
@@ -642,7 +646,7 @@ mod tests {
     fn undecodable_host_is_stale() {
         // Regression: hosts that fail base32 decoding (e.g. legacy hex
         // endpoint ids) must go to the stale bucket so
-        // --remove-orphaned-self can clean them up.
+        // --prune can clean them up.
         let our_ep = test_endpoint(1);
         let cid = test_cid(1);
         let seeded: HashSet<Cid> = [cid].into_iter().collect();
@@ -714,7 +718,7 @@ mod tests {
     fn legacy_iroh_scheme_is_stale() {
         // Migration sweep: a pre-rename `iroh://` URL under our DID no
         // longer parses as an endpoint URL, so it lands in the stale
-        // bucket and --remove-orphaned-self retracts it.
+        // bucket and --prune retracts it.
         let our_ep = test_endpoint(1);
         let cid = test_cid(1);
         let seeded: HashSet<Cid> = [cid].into_iter().collect();
