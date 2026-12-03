@@ -159,9 +159,8 @@ pub enum Command {
 /// A resolved place to fetch an artifact from.
 ///
 /// Owned and serde-friendly, unlike the borrowed COB form (`(&Url, &Did)`).
-/// The caller resolves COB locations (including DID-derived bare
-/// `radiroh://` entries) into this concrete form; the node does no
-/// identity resolution of its own.
+/// The caller resolves COB locations into this concrete form; the node
+/// does no identity resolution of its own.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum FetchLocation {

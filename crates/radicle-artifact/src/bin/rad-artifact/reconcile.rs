@@ -6,16 +6,16 @@
 //!   no `radiroh://{current_endpoint}` location for that CID exists in
 //!   any release under our DID. Auto-fixed by writing the location to
 //!   the most recent matching release.
-//! - **OrphanedSelf**: a `radiroh://{current_endpoint}` (or bare
-//!   `radiroh://`, which resolves to our current endpoint) location
+//! - **OrphanedSelf**: a `radiroh://{current_endpoint}` location
 //!   under our DID exists for a CID we are *not* seeding. Flagged;
 //!   removed either per-CID via `--remove-orphaned <CID>` or in bulk
 //!   via `--prune`.
 //! - **StaleEndpoint**: a `radiroh://{other_endpoint}` location under
 //!   our DID — i.e. one of our previous keys, or a malformed/legacy-encoded
 //!   endpoint id that no longer decodes (e.g. a hex host left over from
-//!   a previous encoding). Also catches pre-rename `iroh://` URLs, which
-//!   no longer parse as endpoint URLs. Reported in summary; removed in
+//!   a previous encoding). Also catches pre-rename `iroh://` URLs and
+//!   legacy bare `radiroh://` URLs, which no longer parse as endpoint
+//!   URLs. Reported in summary; removed in
 //!   bulk by `--prune`.
 
 use std::collections::HashSet;
@@ -145,12 +145,12 @@ struct Classified {
 
 /// Sort each endpoint URL under our DID into one of the three buckets.
 ///
-/// - Bare `radiroh://` (no host) resolves to our current endpoint because
-///   the host falls back to the location author's DID, which is us.
-/// - A host that fails to decode is treated as stale: it isn't our
-///   current endpoint id and belongs in the same removal bucket as
-///   a foreign one. Legacy `iroh://` URLs land here too — `from_url`
-///   rejects the scheme, so they fall into the stale bucket for sweep.
+/// - Only `radiroh://{current_endpoint}` counts as current.
+/// - A host that is missing or fails to decode is treated as stale: it
+///   isn't our current endpoint id and belongs in the same removal
+///   bucket as a foreign one. Legacy `iroh://` URLs land here too —
+///   `from_url` rejects the scheme, so they fall into the stale bucket
+///   for sweep.
 fn classify_locations(
     endpoint_id: EndpointId,
     seeded: &HashSet<Cid>,
@@ -158,9 +158,8 @@ fn classify_locations(
 ) -> Classified {
     let mut out = Classified::default();
     for loc in locations {
-        // A bare radiroh:// resolves to the location author's DID (us);
-        // a hosted one must match our endpoint. Foreign, undecodable, or
-        // legacy `iroh://` URLs don't match and fall to the stale bucket.
+        // Foreign, bare, undecodable, or legacy `iroh://` URLs don't
+        // match and fall to the stale bucket.
         if endpoint_id.matches_url(&loc.url) {
             out.current_endpoint_have.insert(loc.cid);
             if !seeded.contains(&loc.cid) {
@@ -566,7 +565,7 @@ mod tests {
             .into()
     }
 
-    fn bare_iroh_url() -> Url {
+    fn bare_url() -> Url {
         Url::parse(&format!("{}://", EndpointId::URL_SCHEME)).unwrap()
     }
 
@@ -585,22 +584,33 @@ mod tests {
     // --- classify_locations -------------------------------------------------
 
     #[test]
-    fn bare_iroh_is_current_endpoint() {
+    fn bare_url_is_stale() {
+        // A legacy bare radiroh:// is no longer read, so it is stale and
+        // the CID still gets an explicit current-endpoint location.
         let our_ep = test_endpoint(1);
         let cid = test_cid(1);
+        let release = test_release(1);
         let seeded: HashSet<Cid> = [cid].into_iter().collect();
         let out = classify_locations(
             our_ep,
             &seeded,
             [OurLocation {
-                release_id: test_release(1),
+                release_id: release,
                 cid,
-                url: bare_iroh_url(),
+                url: bare_url(),
             }],
         );
-        assert!(out.current_endpoint_have.contains(&cid));
+        assert!(!out.current_endpoint_have.contains(&cid));
         assert!(out.orphaned_self.is_empty());
-        assert!(out.stale_endpoint.is_empty());
+        assert_eq!(out.stale_endpoint.len(), 1);
+
+        let artifacts = vec![ReleaseArtifact {
+            release_id: release,
+            timestamp: 100,
+            cid,
+        }];
+        let scan = find_missing(&seeded, &out.current_endpoint_have, &artifacts);
+        assert_eq!(scan.missing, vec![(release, cid)]);
     }
 
     #[test]

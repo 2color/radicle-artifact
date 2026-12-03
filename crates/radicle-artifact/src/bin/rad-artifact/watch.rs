@@ -443,7 +443,6 @@ fn seed(
     // drop ourselves — fetching from our own endpoint cannot work.
     let artifacts = releases.iter().filter_map(|(_, r)| r.artifact(&want.cid));
     let locations: Vec<FetchLocation> = artifact_locations(artifacts)
-        .map_err(|e| Error::Artifact(e.to_string()))?
         .into_iter()
         .filter(|l| !matches!(l, FetchLocation::Iroh(id) if *id == ctx.endpoint_id))
         .collect();

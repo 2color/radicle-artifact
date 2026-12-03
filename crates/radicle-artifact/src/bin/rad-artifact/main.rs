@@ -1081,9 +1081,9 @@ where
                 .into(),
         ));
     }
-    // Validate radiroh:// URLs up front so a typo in the endpoint id surfaces
-    // here, before it ends up signed into the COB. A bare radiroh:// is allowed
-    // and resolves to the author's DID-derived endpoint id at fetch time.
+    // Validate radiroh:// URLs up front so a typo in the endpoint id, or a
+    // missing one (bare radiroh://), surfaces here, before it ends up signed
+    // into the COB.
     if EndpointId::is_endpoint_url(&url) {
         EndpointId::from_url(&url).map_err(|e| error::Locate::Usage(e.to_string()))?;
     }
@@ -1960,7 +1960,7 @@ fn resolve_retrieval(
         vec![FetchLocation::Url(url.clone())]
     } else {
         let artifacts = matching.iter().filter_map(|(_, r)| r.artifact(&cid));
-        artifact_locations(artifacts)?
+        artifact_locations(artifacts)
     };
     // Short-circuit when no usable source exists. Skipped for offline export,
     // where the bytes are read from the store and no location is needed.
@@ -2232,25 +2232,23 @@ fn run_unseed(
 /// Convert locations from one or more artifacts into fetch locations.
 ///
 /// For `radiroh://<endpoint-id>` URLs, parses the endpoint id from the URL host.
-/// For bare `radiroh://` URLs, derives the endpoint id from the DID that authored
-/// the location (same Ed25519 key). Locations are deduplicated across
-/// artifacts — plain URLs collapse on URL equality, and iroh entries collapse
-/// on resolved endpoint id regardless of how many releases or DIDs contributed
-/// them. URLs whose iroh host fails to parse are skipped with a warning on
+/// Locations are deduplicated across artifacts — plain URLs collapse on URL
+/// equality, and iroh entries collapse on endpoint id regardless of how many
+/// releases or DIDs contributed them. Endpoint URLs whose host is missing
+/// (legacy bare `radiroh://`) or fails to parse are skipped with a warning on
 /// stderr so that one bad entry doesn't sink an otherwise-fetchable artifact.
 pub(crate) fn artifact_locations<'a>(
     artifacts: impl IntoIterator<Item = &'a Artifact>,
-) -> Result<Vec<FetchLocation>, RadArtifactError> {
+) -> Vec<FetchLocation> {
     let mut seen_urls: BTreeSet<&url::Url> = BTreeSet::new();
     let mut seen_iroh: BTreeSet<EndpointId> = BTreeSet::new();
     let mut locations = Vec::new();
     for artifact in artifacts {
-        for (did, urls) in artifact.locations() {
+        for urls in artifact.locations().values() {
             for url in urls {
                 if EndpointId::is_endpoint_url(url) {
                     let endpoint_id = match EndpointId::from_url(url) {
-                        Ok(Some(id)) => id,
-                        Ok(None) => EndpointId::try_from(did).map_err(error::Share::Protocol)?,
+                        Ok(id) => id,
                         Err(e) => {
                             eprintln!("Warning: skipping location {url}: {e}");
                             continue;
@@ -2265,7 +2263,7 @@ pub(crate) fn artifact_locations<'a>(
             }
         }
     }
-    Ok(locations)
+    locations
 }
 
 mod prompt {
@@ -4222,8 +4220,6 @@ mod error {
         // paths so the user doesn't get a generic "no locations" error.
         #[error("no download locations known for artifact {cid}\n  hint: pass --url <URL> to fetch directly, or ask a seeder to run `rad-artifact seed`")]
         NoLocationsForCid { cid: radicle_artifact::Cid },
-        #[error(transparent)]
-        Protocol(radicle_artifact_core::Error),
         #[error("I/O error")]
         Io(#[source] std::io::Error),
     }

@@ -2470,8 +2470,12 @@ mod test {
             .register_artifact(cid, "test artifact".into(), &alice.signer)
             .unwrap();
 
-        // Both Alice and Bob add the same bare radiroh:// URL.
-        let iroh_url = Url::parse("radiroh://").unwrap();
+        // Both Alice and Bob add the same endpoint URL.
+        let iroh_url = radicle_artifact_core::keys::EndpointId::try_from(&Did::from(
+            alice.signer.public_key(),
+        ))
+        .unwrap()
+        .to_url();
         release
             .add_location(cid, iroh_url.clone(), &alice.signer)
             .unwrap();

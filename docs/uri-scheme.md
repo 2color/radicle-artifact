@@ -83,13 +83,14 @@ locations are pre-release, so this is a hard break rather than a dual-read
 transition.
 
 Earlier versions also wrote a **bare** `radiroh://` URL with the host
-omitted, deriving the endpoint id from the author's DID. Such URLs are still
-read: the missing host falls back to the location author's key. The form is
-deprecated and left out of the grammar above. It pins the serving endpoint to
-the author's radicle key, so it can't name an endpoint backed by a separate
-iroh key. Writers always emit the explicit `radiroh://<endpoint-id>` form.
+omitted, deriving the endpoint id from the author's DID. Bare URLs are **not
+read** either: a fetch skips them, and `EndpointId::from_url` rejects them.
+The form pinned the serving endpoint to the author's radicle key, so it
+couldn't name an endpoint backed by a separate iroh key. Writers always emit
+the explicit `radiroh://<endpoint-id>` form.
 
-To clean up `iroh://` locations from earlier versions under your DID and migrate to the new `radiroh://`, run:
+To replace `iroh://` and bare `radiroh://` locations from earlier versions
+under your DID with explicit `radiroh://<endpoint-id>` locations, run:
 
 ```
 rad-artifact reconcile --prune

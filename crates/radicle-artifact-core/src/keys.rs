@@ -72,11 +72,11 @@ impl EndpointId {
 
     /// Parse a `radiroh://<id>` URL into an endpoint id.
     ///
-    /// Returns `Ok(None)` for a bare `radiroh://` (no host) so callers
-    /// can fall back to deriving the endpoint id from the location
-    /// author's DID. Legacy `iroh://` URLs are rejected — use
+    /// Rejects a bare `radiroh://` (no host): the legacy form that
+    /// resolved to the location author's DID is no longer read. Legacy
+    /// `iroh://` URLs are rejected too — use
     /// [`EndpointId::is_legacy_endpoint_url`] to flag them for sweep.
-    pub fn from_url(url: &Url) -> Result<Option<Self>, Error> {
+    pub fn from_url(url: &Url) -> Result<Self, Error> {
         if url.scheme() != Self::URL_SCHEME {
             return Err(Error::Key(format!(
                 "expected {}:// scheme, got '{}'",
@@ -85,8 +85,8 @@ impl EndpointId {
             )));
         }
         match url.host_str() {
-            Some(host) if !host.is_empty() => Self::from_base32(host).map(Some),
-            _ => Ok(None),
+            Some(host) if !host.is_empty() => Self::from_base32(host),
+            _ => Err(Error::Key(format!("URL '{url}' has no endpoint id host"))),
         }
     }
 
@@ -98,16 +98,10 @@ impl EndpointId {
 
     /// Whether `url` advertises this endpoint as a provider.
     ///
-    /// A bare `radiroh://` (no host) matches any endpoint — it resolves
-    /// to the location author's DID-derived endpoint. A hosted
     /// `radiroh://<id>` matches only when `<id>` equals this endpoint.
-    /// Non-endpoint URLs (wrong scheme, malformed host) never match.
+    /// Other URLs (wrong scheme, bare, malformed host) never match.
     pub fn matches_url(&self, url: &Url) -> bool {
-        match Self::from_url(url) {
-            Ok(Some(id)) => id == *self,
-            Ok(None) => true,
-            Err(_) => false,
-        }
+        Self::from_url(url).is_ok_and(|id| id == *self)
     }
 
     /// `true` iff `url.scheme()` is the pre-rename `iroh://` scheme.
@@ -173,8 +167,7 @@ impl FromStr for EndpointId {
     /// Parse the canonical `radiroh://<base32>` URL form.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let url = Url::parse(s).map_err(|e| Error::Key(format!("invalid URL '{s}': {e}")))?;
-        Self::from_url(&url)?
-            .ok_or_else(|| Error::Key(format!("URL '{s}' has no endpoint id host")))
+        Self::from_url(&url)
     }
 }
 
@@ -308,7 +301,7 @@ mod tests {
     fn url_round_trip() {
         let id = fixed_id();
         let url = id.to_url();
-        let parsed = EndpointId::from_url(&url).unwrap().unwrap();
+        let parsed = EndpointId::from_url(&url).unwrap();
         assert_eq!(parsed, id);
     }
 
@@ -323,9 +316,9 @@ mod tests {
     }
 
     #[test]
-    fn from_url_bare_is_none() {
+    fn from_url_rejects_bare() {
         let url = Url::parse("radiroh://").unwrap();
-        assert_eq!(EndpointId::from_url(&url).unwrap(), None);
+        assert!(EndpointId::from_url(&url).is_err());
     }
 
     #[test]
@@ -390,8 +383,8 @@ mod tests {
     fn matches_url_rules() {
         let id = fixed_id();
         let other = iroh_base::SecretKey::from_bytes(&[9u8; 32]).public().into();
-        // Bare radiroh:// matches any endpoint (DID-derived fallback).
-        assert!(id.matches_url(&Url::parse("radiroh://").unwrap()));
+        // Bare radiroh:// is no longer read, so it matches nothing.
+        assert!(!id.matches_url(&Url::parse("radiroh://").unwrap()));
         // Hosted matches only the same endpoint.
         assert!(id.matches_url(&id.to_url()));
         assert!(!id.matches_url(&EndpointId::to_url(&other)));
