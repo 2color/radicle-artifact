@@ -178,7 +178,7 @@ pub fn run(
     profile: &Profile,
 ) -> Result<(), Error> {
     match cli.command {
-        Subcommand::Start(c) => start(c, profile),
+        Subcommand::Start(c) => start(c, no_announce, no_input, profile),
         Subcommand::Stop => stop(profile),
         Subcommand::Status(c) => status(c, profile),
         Subcommand::List(c) => list(c, repo_override, profile),
@@ -203,7 +203,7 @@ pub(crate) fn client_err(e: ClientError) -> Error {
     Error::Client(e)
 }
 
-fn start(cmd: Start, profile: &Profile) -> Result<(), Error> {
+fn start(cmd: Start, no_announce: bool, no_input: bool, profile: &Profile) -> Result<(), Error> {
     if cmd.foreground {
         return start_foreground();
     }
@@ -229,8 +229,7 @@ fn start(cmd: Start, profile: &Profile) -> Result<(), Error> {
     }
 
     // A changed EndpointId after start means the node made a new key.
-    let key_path = keys::endpoint_key_path(home);
-    let before = keys::read_endpoint_id(&key_path);
+    let before = keys::read_endpoint_id(&keys::endpoint_key_path(home));
     lifecycle::rotate_log(home)?;
     let mut child = lifecycle::spawn_detached(home)?;
 
@@ -247,10 +246,40 @@ fn start(cmd: Start, profile: &Profile) -> Result<(), Error> {
         socket.display()
     );
     eprintln!("   tip: check on it anytime with `rad-artifact node status`");
-    if keys::read_endpoint_id(&key_path) != before {
-        eprintln!("   New Endpoint Key: run `rad-artifact reconcile --all-repos --prune` to replace stale Locations");
+    let now = Client::new(socket)
+        .call::<Status>(&NodeMsg::Status, client::DEFAULT_TIMEOUT)
+        .ok()
+        .map(|s| s.endpoint_id);
+    if let Some(id) = now.filter(|id| before != Some(*id)) {
+        reconcile_new_key(id, no_announce, no_input, profile);
     }
     Ok(())
+}
+
+/// After the node made a new Endpoint Key, Locations under our DID name
+/// the old one. In a terminal, run reconcile, which shows its plan and
+/// asks before it removes. Otherwise only print the command.
+fn reconcile_new_key(id: EndpointId, no_announce: bool, no_input: bool, profile: &Profile) {
+    const HINT: &str =
+        "if you seeded before, run `rad-artifact reconcile --all-repos --prune` to replace old Locations";
+    eprintln!();
+    eprintln!("New endpoint key {id} (this is a one-time operation).");
+    if no_input || !std::io::stdin().is_terminal() {
+        eprintln!("   {HINT}");
+        return;
+    }
+    eprintln!("Checking Locations under your DID.");
+    let cli = crate::reconcile::Cli {
+        all_repos: true,
+        remove_orphaned: Vec::new(),
+        prune: true,
+        dry_run: false,
+    };
+    // The node is up, so a reconcile failure must not fail the start.
+    if let Err(e) = crate::reconcile::run(cli, None, no_announce, no_input, profile) {
+        eprintln!("warning: reconcile failed: {e}");
+        eprintln!("   {HINT}");
+    }
 }
 
 /// Run the daemon attached to this terminal: spawn `rad-artifact-node`
