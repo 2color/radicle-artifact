@@ -1,8 +1,8 @@
-//! Key conversion between radicle and iroh identities, plus the endpoint id type.
+//! The node's Endpoint Key and the endpoint id type.
 //!
-//! Radicle and iroh both use ed25519 keys. These utilities convert between
-//! the two representations, enabling a single identity to be used for both
-//! Radicle COB operations and iroh-blobs networking.
+//! The node signs iroh traffic with its own Endpoint Key, stored in
+//! `<home>/artifacts/iroh.key`. It is not the radicle DID key: on
+//! Heartwood 2, `radicle-node` holds that key.
 //!
 //! [`EndpointId`] is the project's wire-form newtype around [`iroh_base::EndpointId`].
 //! Its canonical text form — used by `Display`, `FromStr`, `Status.endpoint_id`
@@ -12,10 +12,12 @@
 //! a different alphabet and must never appear in user-facing output.
 
 use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use multibase::Base;
-use radicle::crypto::ssh::keystore::Keystore;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
@@ -187,64 +189,95 @@ impl<'de> Deserialize<'de> for EndpointId {
     }
 }
 
-/// Derive an [`EndpointId`] from a radicle DID's public key.
-///
-/// Both are ed25519 — the 32-byte key is used directly. This allows
-/// looking up iroh endpoints by the DID of the peer that registered
-/// a `radiroh://` location in an artifact COB.
-impl TryFrom<&radicle::identity::Did> for EndpointId {
-    type Error = Error;
+/// File name of the node's Endpoint Key under `<home>/artifacts/`.
+const ENDPOINT_KEY_FILE: &str = "iroh.key";
 
-    fn try_from(did: &radicle::identity::Did) -> Result<Self, Self::Error> {
-        let bytes = did.as_key().into_inner();
-        let inner = iroh_base::EndpointId::from_bytes(&bytes)
-            .map_err(|e| Error::Key(format!("invalid iroh public key from DID: {e}")))?;
-        Ok(EndpointId(inner))
-    }
+/// Path to the node's Endpoint Key: `<home>/artifacts/iroh.key`.
+pub fn endpoint_key_path(home: &Path) -> PathBuf {
+    home.join(crate::ARTIFACTS_DIR).join(ENDPOINT_KEY_FILE)
 }
 
-/// Convert a radicle secret key to an iroh secret key.
-///
-/// Both are ed25519 — the 32-byte seed is extracted from the radicle key
-/// and used to construct the iroh key. The resulting iroh endpoint ID
-/// will match the radicle DID's public key, so peers can derive the
-/// iroh address from the DID alone.
-pub fn radicle_secret_to_iroh(
-    keystore: &Keystore,
-    passphrase: Option<radicle::crypto::ssh::keystore::Passphrase>,
-) -> Result<iroh_base::SecretKey, Error> {
-    let sk = keystore
-        .secret_key(passphrase)
-        .map_err(|e| Error::Key(format!("failed to read radicle secret key: {e}")))?
-        .ok_or_else(|| Error::Key("radicle secret key not found".into()))?;
+/// How [`load_or_create_endpoint_key`] got the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Created {
+    /// A valid key was already on disk.
+    No,
+    /// No key file existed; a new key was written.
+    Missing,
+    /// The key file was not a valid key; a new key replaced it.
+    ReplacedInvalid,
+}
 
-    Ok(iroh_base::SecretKey::from_bytes(sk.as_bytes()))
+/// Load the node's Endpoint Key from `path`, or create one.
+///
+/// The Endpoint Key is the node's own iroh secret key, kept apart from
+/// the radicle DID key. The file holds the raw 32 bytes. A missing or
+/// invalid file gets a new key, written to a temp file with mode 0600 and
+/// renamed into place, so a crash never leaves half a key.
+pub fn load_or_create_endpoint_key(path: &Path) -> Result<(iroh_base::SecretKey, Created), Error> {
+    let created = match read_key_file(path) {
+        Ok(Some(sk)) => return Ok((sk, Created::No)),
+        Ok(None) => Created::ReplacedInvalid,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Created::Missing,
+        Err(e) => return Err(key_io_err(path, e)),
+    };
+    let sk = iroh_base::SecretKey::generate();
+    write_key_file(path, &sk).map_err(|e| key_io_err(path, e))?;
+    Ok((sk, created))
+}
+
+/// The [`EndpointId`] of the Endpoint Key at `path`, without creating one.
+///
+/// `None` when the file is missing, unreadable or not a valid key.
+pub fn read_endpoint_id(path: &Path) -> Option<EndpointId> {
+    read_key_file(path)
+        .ok()
+        .flatten()
+        .map(|sk| sk.public().into())
+}
+
+/// `Ok(None)` when the file exists but does not hold exactly 32 bytes.
+fn read_key_file(path: &Path) -> io::Result<Option<iroh_base::SecretKey>> {
+    let bytes = fs::read(path)?;
+    let arr: Result<[u8; 32], _> = bytes.try_into();
+    Ok(arr.ok().map(|b| iroh_base::SecretKey::from_bytes(&b)))
+}
+
+fn write_key_file(path: &Path, sk: &iroh_base::SecretKey) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("key path has no parent directory"))?;
+    fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("key.tmp");
+    // `mode` applies only on create, so a leftover tmp file could keep
+    // looser permissions. Remove it and create a fresh one.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(&sk.to_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
+fn key_io_err(path: &Path, e: io::Error) -> Error {
+    Error::Key(format!("endpoint key {}: {e}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
-    use radicle::crypto::ssh::keystore::Passphrase;
-
     use super::*;
 
     fn fixed_id() -> EndpointId {
         iroh_base::SecretKey::from_bytes(&[7u8; 32]).public().into()
-    }
-
-    #[test]
-    fn radicle_and_iroh_keys_share_same_public_identity() {
-        let tmp = tempfile::tempdir().unwrap();
-        let keystore = Keystore::new(&tmp);
-        keystore
-            .init("test", None, radicle::crypto::Seed::new([1u8; 32]))
-            .unwrap();
-
-        let iroh_sk = radicle_secret_to_iroh(&keystore, None).unwrap();
-
-        let radicle_pk = keystore.public_key().unwrap().unwrap();
-        let iroh_pk = iroh_sk.public();
-
-        assert_eq!(&radicle_pk.into_inner(), iroh_pk.as_bytes());
     }
 
     #[test]
@@ -256,27 +289,6 @@ mod tests {
             id.to_pkarr_uri(),
             "pk:47egckhw97eo1bq1firx71zqq3y3e3gqzfpwo31pm44xbddeg7ty"
         );
-    }
-
-    /// Pins the radicle -> iroh derivation to a known vector.
-    #[test]
-    fn iroh_key_derivation_matches_known_vector() {
-        const SEED: [u8; 32] = [1u8; 32];
-        const EXPECTED_DID: &str = "did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX";
-        const EXPECTED_ENDPOINT: &str =
-            "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
-
-        let tmp = tempfile::tempdir().unwrap();
-        let keystore = Keystore::new(&tmp);
-        keystore
-            .init("test", None, radicle::crypto::Seed::new(SEED))
-            .unwrap();
-
-        let did = radicle::identity::Did::from(keystore.public_key().unwrap().unwrap());
-        assert_eq!(did.to_string(), EXPECTED_DID);
-
-        let iroh_sk = radicle_secret_to_iroh(&keystore, None).unwrap();
-        assert_eq!(iroh_sk.public().to_string(), EXPECTED_ENDPOINT);
     }
 
     #[test]
@@ -394,24 +406,68 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_keystore_requires_passphrase() {
+    fn endpoint_key_is_created_once_then_reused() {
         let tmp = tempfile::tempdir().unwrap();
-        let keystore = Keystore::new(&tmp);
-        keystore
-            .init(
-                "test",
-                Some(Passphrase::new("hunter2".into())),
-                radicle::crypto::Seed::new([2u8; 32]),
-            )
-            .unwrap();
+        let path = endpoint_key_path(tmp.path());
+        assert_eq!(read_endpoint_id(&path), None);
 
-        // Fails without passphrase
-        assert!(radicle_secret_to_iroh(&keystore, None).is_err());
+        let (first, created) = load_or_create_endpoint_key(&path).unwrap();
+        assert_eq!(created, Created::Missing);
+        let (again, created) = load_or_create_endpoint_key(&path).unwrap();
+        assert_eq!(created, Created::No);
+        assert_eq!(first.to_bytes(), again.to_bytes());
+        assert_eq!(read_endpoint_id(&path), Some(first.public().into()));
+    }
 
-        // Succeeds with correct passphrase and produces matching public key
-        let iroh_sk =
-            radicle_secret_to_iroh(&keystore, Some(Passphrase::new("hunter2".into()))).unwrap();
-        let radicle_pk = keystore.public_key().unwrap().unwrap();
-        assert_eq!(&radicle_pk.into_inner(), iroh_sk.public().as_bytes());
+    #[test]
+    fn endpoint_key_reuses_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = endpoint_key_path(tmp.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [3u8; 32]).unwrap();
+
+        let (sk, created) = load_or_create_endpoint_key(&path).unwrap();
+        assert_eq!(created, Created::No);
+        assert_eq!(sk.to_bytes(), [3u8; 32]);
+    }
+
+    #[test]
+    fn endpoint_key_replaces_invalid_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = endpoint_key_path(tmp.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"short").unwrap();
+        assert_eq!(read_endpoint_id(&path), None);
+
+        let (sk, created) = load_or_create_endpoint_key(&path).unwrap();
+        assert_eq!(created, Created::ReplacedInvalid);
+        assert_eq!(fs::read(&path).unwrap(), sk.to_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_key_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = endpoint_key_path(tmp.path());
+        load_or_create_endpoint_key(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_key_file_is_private_despite_loose_tmp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = endpoint_key_path(tmp.path());
+        let leftover = path.with_extension("key.tmp");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&leftover, b"").unwrap();
+        fs::set_permissions(&leftover, fs::Permissions::from_mode(0o644)).unwrap();
+
+        load_or_create_endpoint_key(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

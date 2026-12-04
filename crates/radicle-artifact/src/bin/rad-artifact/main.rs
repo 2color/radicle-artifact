@@ -19,7 +19,7 @@ use radicle_artifact::trust::{Scope, Trust, Untrusted};
 use radicle_artifact::*;
 use radicle_artifact_client::{sync::Client, DownloadArgs, FetchArgs};
 use radicle_artifact_core::cid as share;
-use radicle_artifact_core::keys::EndpointId;
+use radicle_artifact_core::keys::{self, EndpointId};
 use radicle_artifact_core::protocol::{Command, FetchLocation, FetchProgress, HasResult};
 use url::Url;
 
@@ -331,12 +331,20 @@ fn run(args: Args) -> Result<(), RadArtifactError> {
                 &repo,
                 releases.delegates(),
                 &local,
+                local_endpoint(&profile),
                 &profile,
             )?;
         }
         Command::List(cmd) => {
             let local = Did::from(*profile.id());
-            list_releases(cmd, &releases, &repo, &local, &profile)?;
+            list_releases(
+                cmd,
+                &releases,
+                &repo,
+                &local,
+                local_endpoint(&profile),
+                &profile,
+            )?;
         }
         Command::Stats(cmd) => run_stats(cmd, &releases)?,
         Command::Verify(cmd) => {
@@ -1531,6 +1539,12 @@ fn use_pretty(pretty: bool, json: bool) -> bool {
     std::io::stdout().is_terminal()
 }
 
+/// The local node's EndpointId, read from its Endpoint Key file. Works
+/// when the node is stopped; `None` before the node first starts.
+fn local_endpoint(profile: &Profile) -> Option<EndpointId> {
+    keys::read_endpoint_id(&keys::endpoint_key_path(profile.home.path()))
+}
+
 /// Build a [`display::Style`]: color is on when stdout is a TTY and `NO_COLOR`
 /// is unset, off otherwise. `verbose` is forwarded to the style.
 fn pretty_style(verbose: bool) -> display::Style {
@@ -1554,6 +1568,7 @@ fn show_release(
     repo: &Repository,
     delegates: &BTreeSet<Did>,
     local: &Did,
+    endpoint: Option<EndpointId>,
     aliases: &impl AliasStore,
 ) -> Result<(), error::Show> {
     // --release narrows to one release; <revision> returns every
@@ -1594,7 +1609,8 @@ fn show_release(
         scope: list_scope(all_authors, untrusted),
         include_redacted: redacted,
     };
-    let shown = display::Releases::new(candidates.into_iter(), aliases, filters, true, repo, repo);
+    let shown = display::Releases::new(candidates.into_iter(), aliases, filters, true, repo, repo)
+        .with_endpoint(endpoint);
     if use_pretty(pretty, json) {
         print!("{}", shown.pretty_detailed(pretty_style(verbose)));
     } else {
@@ -1618,6 +1634,7 @@ fn list_releases(
     releases: &Releases<Repository>,
     repo: &Repository,
     local: &Did,
+    endpoint: Option<EndpointId>,
     aliases: &impl AliasStore,
 ) -> Result<(), error::List> {
     // Delegates drive both the redaction and author filters; the flags
@@ -1641,7 +1658,8 @@ fn list_releases(
         scope: list_scope(all_authors, untrusted),
         include_redacted: redacted,
     };
-    let releases = display::Releases::new(iter, aliases, filters, false, repo, repo);
+    let releases =
+        display::Releases::new(iter, aliases, filters, false, repo, repo).with_endpoint(endpoint);
     if use_pretty(pretty, json) {
         print!("{}", releases.pretty(pretty_style(verbose)));
     } else {

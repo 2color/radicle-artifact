@@ -2,32 +2,25 @@
 //!
 //! The daemon itself lives in the separate `rad-artifact-node` binary
 //! (from the `radicle-artifact-node` crate). The parent CLI:
-//! 1. resolves the keystore passphrase from `RAD_PASSPHRASE` or prompts
-//! 2. rotates `<home>/artifacts/node.log`
-//! 3. spawns `rad-artifact-node` (sibling of the current executable, or
-//!    from `$PATH`), redirecting stdout/stderr to the log file and
-//!    exporting `RAD_PASSPHRASE` to the child
-//! 4. polls [`Client::is_running`] for ~6 s to confirm a healthy start
+//! 1. rotates `<home>/artifacts/node.log`
+//! 2. spawns `rad-artifact-node` (sibling of the current executable, or
+//!    from `$PATH`), redirecting stdout/stderr to the log file
+//! 3. polls [`Client::is_running`] for ~6 s to confirm a healthy start
 //!
 //! No PID file. The socket alone is the lifecycle marker; the parent
-//! decides "is a node up?" via the socket probe.
+//! decides "is a node up?" via the socket probe. No passphrase either:
+//! the node uses its own Endpoint Key, not the radicle keystore.
 
 use std::fs;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use radicle::crypto::ssh::keystore::{Keystore, Passphrase};
 use radicle_artifact_client::sync::Client;
 use radicle_artifact_core::ARTIFACTS_DIR;
 
 /// Name of the daemon binary this CLI spawns.
 pub const NODE_BIN: &str = "rad-artifact-node";
-
-/// Environment variable carrying the keystore passphrase from the
-/// parent CLI to the spawned foreground node.
-pub const PASSPHRASE_ENV: &str = "RAD_PASSPHRASE";
 
 /// How long the parent CLI waits for the child to come online before
 /// surfacing a "see node logs" error.
@@ -42,16 +35,6 @@ pub enum LifecycleError {
     /// Local I/O failure (mkdir, file open, spawn).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// Could not query the keystore.
-    #[error("keystore error: {0}")]
-    Keystore(String),
-    /// Encrypted keystore needs a passphrase but no terminal is
-    /// available for prompting.
-    #[error("encrypted keystore requires RAD_PASSPHRASE (no terminal for prompt)")]
-    PassphraseNoTerminal,
-    /// Interactive passphrase prompt was cancelled or failed.
-    #[error("passphrase prompt failed: {0}")]
-    PassphrasePrompt(String),
     /// Child exited or never bound the socket within [`STARTUP_TIMEOUT`].
     #[error("node did not come online within {0:?}; see `{1}` or run `rad-artifact node start --foreground` to diagnose")]
     StartupTimeout(Duration, PathBuf),
@@ -123,48 +106,17 @@ fn open_log_file(home: &Path) -> Result<fs::File, LifecycleError> {
         .map_err(LifecycleError::Io)
 }
 
-/// Resolve the keystore passphrase for starting the daemon.
-///
-/// Returns `Ok(None)` for non-encrypted keystores (the caller passes
-/// `None` to [`radicle_artifact_core::keys::radicle_secret_to_iroh`]). For
-/// encrypted keystores: prefer `RAD_PASSPHRASE`, fall back to an
-/// interactive prompt — fails when stderr is not a terminal.
-pub fn resolve_passphrase(keystore: &Keystore) -> Result<Option<Passphrase>, LifecycleError> {
-    let encrypted = keystore
-        .is_encrypted()
-        .map_err(|e| LifecycleError::Keystore(e.to_string()))?;
-    if !encrypted {
-        return Ok(None);
-    }
-    if let Some(p) = radicle::profile::env::passphrase() {
-        return Ok(Some(p));
-    }
-    if !std::io::stderr().is_terminal() {
-        return Err(LifecycleError::PassphraseNoTerminal);
-    }
-    let entered = inquire::Password::new("Enter passphrase to unlock your radicle key:")
-        .with_display_mode(inquire::PasswordDisplayMode::Masked)
-        .without_confirmation()
-        .prompt()
-        .map_err(|e| LifecycleError::PassphrasePrompt(e.to_string()))?;
-    Ok(Some(Passphrase::from(entered)))
-}
-
 /// Spawn the `rad-artifact-node` daemon detached from the current
 /// process.
 ///
 /// The child inherits no stdin, gets stdout/stderr redirected to
-/// `<home>/artifacts/node.log`, and receives `RAD_PASSPHRASE` when
-/// `passphrase` is `Some`.
+/// `<home>/artifacts/node.log`.
 ///
 /// Returns the child handle so the caller can kill it if the node never
 /// comes online (otherwise a child stuck mid-bind would be orphaned).
 /// On a healthy start the caller drops the handle and the daemon keeps
 /// running — on parent exit it reparents to init, which reaps it.
-pub fn spawn_detached(
-    home: &Path,
-    passphrase: Option<&Passphrase>,
-) -> Result<std::process::Child, LifecycleError> {
+pub fn spawn_detached(home: &Path) -> Result<std::process::Child, LifecycleError> {
     let exe = find_node_bin()?;
     let log = open_log_file(home)?;
     // The Command takes ownership of the writer; clone the fd so both
@@ -175,9 +127,6 @@ pub fn spawn_detached(
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::from(log));
     cmd.stderr(Stdio::from(stderr_dup));
-    if let Some(p) = passphrase {
-        cmd.env(PASSPHRASE_ENV, p.as_str());
-    }
     Ok(cmd.spawn()?)
 }
 

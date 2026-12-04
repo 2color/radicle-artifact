@@ -25,7 +25,7 @@ use radicle_artifact::lifecycle;
 use radicle_artifact::{Cid, ReleaseId, Releases};
 use radicle_artifact_client::{self as client, sync::Client, ClientError};
 use radicle_artifact_core::cid as share;
-use radicle_artifact_core::keys::EndpointId;
+use radicle_artifact_core::keys::{self, EndpointId};
 use radicle_artifact_core::protocol::{
     Command as NodeMsg, ImportMode, PkarrStats, RelayStats, SeedReceipt, SeededEntry, Status,
     UnseedReceipt,
@@ -134,7 +134,7 @@ pub enum Error {
     /// The detached child never bound the socket within the timeout.
     #[error("node did not come online within {0:?}; check the log file at {1}")]
     StartupTimeout(std::time::Duration, std::path::PathBuf),
-    /// Parent-side lifecycle failure (passphrase, log rotation, spawn).
+    /// Parent-side lifecycle failure (log rotation, spawn).
     #[error(transparent)]
     Lifecycle(#[from] radicle_artifact::lifecycle::LifecycleError),
     /// Generic client failure not classified as NotRunning.
@@ -205,7 +205,7 @@ pub(crate) fn client_err(e: ClientError) -> Error {
 
 fn start(cmd: Start, profile: &Profile) -> Result<(), Error> {
     if cmd.foreground {
-        return start_foreground(profile);
+        return start_foreground();
     }
 
     let home = profile.home.path();
@@ -228,9 +228,11 @@ fn start(cmd: Start, profile: &Profile) -> Result<(), Error> {
         std::fs::remove_file(&socket).map_err(Error::Io)?;
     }
 
-    let passphrase = lifecycle::resolve_passphrase(&profile.keystore)?;
+    // A changed EndpointId after start means the node made a new key.
+    let key_path = keys::endpoint_key_path(home);
+    let before = keys::read_endpoint_id(&key_path);
     lifecycle::rotate_log(home)?;
-    let mut child = lifecycle::spawn_detached(home, passphrase.as_ref())?;
+    let mut child = lifecycle::spawn_detached(home)?;
 
     if !lifecycle::wait_until_running(&socket, lifecycle::STARTUP_TIMEOUT) {
         // The child never answered: it may be wedged mid-bind. Kill and
@@ -245,6 +247,9 @@ fn start(cmd: Start, profile: &Profile) -> Result<(), Error> {
         socket.display()
     );
     eprintln!("   tip: check on it anytime with `rad-artifact node status`");
+    if keys::read_endpoint_id(&key_path) != before {
+        eprintln!("   New Endpoint Key: run `rad-artifact reconcile --all-repos --prune` to replace stale Locations");
+    }
     Ok(())
 }
 
@@ -252,15 +257,11 @@ fn start(cmd: Start, profile: &Profile) -> Result<(), Error> {
 /// with inherited stdio and wait for it to exit. The daemon logic lives
 /// in that binary; this is just a convenience wrapper so the familiar
 /// `node start --foreground` keeps working.
-fn start_foreground(profile: &Profile) -> Result<(), Error> {
+fn start_foreground() -> Result<(), Error> {
     let exe = lifecycle::find_node_bin()?;
-    let passphrase = lifecycle::resolve_passphrase(&profile.keystore)?;
-
-    let mut cmd = std::process::Command::new(exe);
-    if let Some(p) = passphrase.as_ref() {
-        cmd.env(lifecycle::PASSPHRASE_ENV, p.as_str());
-    }
-    let status = cmd.status().map_err(Error::Io)?;
+    let status = std::process::Command::new(exe)
+        .status()
+        .map_err(Error::Io)?;
     if !status.success() {
         return Err(Error::Usage(format!(
             "{} exited: {status}",

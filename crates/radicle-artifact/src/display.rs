@@ -355,6 +355,15 @@ impl Releases {
         Self { releases }
     }
 
+    /// Set the local node's EndpointId for the 🌱 seeding badge. `None`
+    /// (the default) shows nothing as seeding.
+    pub fn with_endpoint(mut self, endpoint: Option<EndpointId>) -> Self {
+        for r in &mut self.releases {
+            r.endpoint = endpoint;
+        }
+        self
+    }
+
     /// Pretty print as a compact list, suitable for the `list` command.
     /// Releases are separated by a dim rule; a summary footer reports
     /// total release and artifact counts.
@@ -446,6 +455,9 @@ pub struct Release {
     /// `locations` and their own DID.
     #[serde(skip)]
     local: Option<Did>,
+    /// Local node's EndpointId, the other half of the seeding badge.
+    #[serde(skip)]
+    endpoint: Option<EndpointId>,
 }
 
 impl Release {
@@ -534,22 +546,27 @@ impl Release {
             creator_alias: resolve(&creator, aliases),
             artifacts,
             local: filters.trust.local.copied(),
+            endpoint: None,
         }
+    }
+
+    /// Set the local node's EndpointId for the 🌱 seeding badge.
+    pub fn with_endpoint(mut self, endpoint: Option<EndpointId>) -> Self {
+        self.endpoint = endpoint;
+        self
     }
 
     /// Whether the local user advertises itself as a provider for this
     /// artifact: it carries a `radiroh://` location under our own DID
-    /// that resolves to our endpoint id — computed identically to how
-    /// any peer decides we're a provider. See [`EndpointId::matches_url`].
+    /// that names our node's EndpointId. See [`EndpointId::matches_url`].
     fn seeding(&self, artifact: &Artifact) -> bool {
-        self.local.is_some_and(|local| {
-            EndpointId::try_from(&local).is_ok_and(|me| {
-                artifact
-                    .locations
-                    .iter()
-                    .any(|l| l.did == local && me.matches_url(&l.url))
-            })
-        })
+        let (Some(local), Some(me)) = (self.local, self.endpoint) else {
+            return false;
+        };
+        artifact
+            .locations
+            .iter()
+            .any(|l| l.did == local && me.matches_url(&l.url))
     }
 
     /// Build the colored release header line: bullet, short id, ref
@@ -1357,6 +1374,7 @@ mod tests {
             creator_alias: Some("alice".to_string()),
             artifacts: vec![artifact],
             local: None,
+            endpoint: None,
         };
 
         assert_eq!(

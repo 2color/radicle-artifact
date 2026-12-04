@@ -118,7 +118,7 @@ Release
 
 radicle-artifact is a companion to Radicle, not a replacement for it. It links the [`radicle`](https://crates.io/crates/radicle) crate as a library (it never shells out to the `rad` CLI) and borrows two things from your local Radicle installation:
 
-- **Identity** — your Ed25519 keystore. The same secret signs every COB op and derives the iroh seeder's endpoint id, so an encrypted keystore needs `RAD_PASSPHRASE` (or an interactive prompt). Your DID is your Radicle NodeID.
+- **Identity** — your Ed25519 keystore signs every COB op, through ssh-agent like `rad`. Your DID is your Radicle NodeID. The seeding node does not use this key: it has its own Endpoint Key (below).
 - **Storage** — your Radicle profile home and git storage, where releases are read and written as COBs.
 
 A COB write (`register`, `attest`, `location add`, ...) is a local git operation. By default the CLI then **announces** the change to the network by calling the running Radicle node over its control socket; this is the only step that needs the node up. Pass `--no-announce` to skip it and announce later with `rad sync -a`.
@@ -244,7 +244,7 @@ The daemon stores blobs under `<home>/artifacts/store/` (persistent iroh-blobs F
 
 Log verbosity is controlled via `RUST_LOG`, which covers both this crate and iroh — e.g. `RUST_LOG=iroh_blobs=debug rad-artifact node start`. Default filter: `warn,iroh=warn,iroh_blobs=warn,radicle_artifact_node=info,radicle_artifact_core=info`.
 
-The node never writes COB ops — every signed location write (`add_location`, `remove_location`) happens client-side. The daemon's identity (the iroh endpoint id) currently derives from the same Ed25519 secret as your Radicle DID, so `RAD_PASSPHRASE` is required on start when the keystore is encrypted (or the parent CLI will prompt).
+The node never writes COB ops — every signed location write (`add_location`, `remove_location`) happens client-side. The daemon's identity (the iroh endpoint id) comes from its own Endpoint Key in `~/.radicle/artifacts/iroh.key`, not from your DID key. The node creates the key on first start, so `node start` never asks for a passphrase. If you upgrade from a version that used the DID key, your old `radiroh://` Locations name the old endpoint: run `rad-artifact reconcile --all-repos --prune` to replace them.
 
 `rad-artifact reconcile` compares the node's seeded set to the COB locations under your DID. It auto-adds missing `radiroh://{endpoint_id}` URLs for artifacts you're seeding, and flags drift in the other direction (URLs you left behind, stale endpoint ids) without auto-removing — pass `--remove-orphaned <CID>` or `--prune` explicitly when you want it gone. It also reports **dangling tags** — CIDs the node is seeding that no release references at all (so no location can anchor to them); reclaim them with `rad-artifact unseed --cid <CID>`.
 

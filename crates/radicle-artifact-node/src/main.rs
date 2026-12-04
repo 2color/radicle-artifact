@@ -6,11 +6,12 @@
 //! stop) lives in the `rad-artifact` CLI, which spawns this binary and
 //! drives it over the control socket.
 //!
-//! For encrypted keystores the passphrase is read from `RAD_PASSPHRASE`
-//! — the spawning CLI resolves prompts; this process never asks.
+//! The node signs iroh traffic with its own Endpoint Key
+//! (`<home>/artifacts/iroh.key`), created on first start. It never reads
+//! the radicle keystore, so it never needs a passphrase.
 
 use radicle::prelude::Profile;
-use radicle_artifact_core::keys::radicle_secret_to_iroh;
+use radicle_artifact_core::keys::{self, Created, EndpointId};
 use radicle_artifact_node::node;
 
 fn main() {
@@ -23,7 +24,7 @@ fn main() {
             println!(
                 "rad-artifact-node {}\n\nRuns the artifact seeding daemon in the foreground.\n\
                  Drive it with the rad-artifact CLI (`rad-artifact node ...`).\n\n\
-                 Set RAD_PASSPHRASE for encrypted keystores; RUST_LOG controls logging.",
+                 RUST_LOG controls logging.",
                 env!("CARGO_PKG_VERSION")
             );
             return;
@@ -57,18 +58,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .try_init();
 
     let profile = Profile::load()?;
-    let passphrase = if profile.keystore.is_encrypted()? {
-        match radicle::profile::env::passphrase() {
-            Some(p) => Some(p),
-            None => {
-                return Err("encrypted keystore requires RAD_PASSPHRASE in the environment".into())
-            }
-        }
-    } else {
-        None
-    };
-    let secret = radicle_secret_to_iroh(&profile.keystore, passphrase)?;
     let home = profile.home.path().to_path_buf();
+    let (secret, created) = keys::load_or_create_endpoint_key(&keys::endpoint_key_path(&home))?;
+    let id = EndpointId::from(secret.public());
+    const HINT: &str =
+        "if you seeded before, run `rad-artifact reconcile --all-repos --prune` to replace old Locations";
+    // Explicit target: this binary's own target (`rad_artifact_node`) is
+    // not in the default filter, so the line would be dropped.
+    match created {
+        Created::No => {}
+        Created::Missing => {
+            tracing::info!(target: "radicle_artifact_node", "created Endpoint Key {id}; {HINT}")
+        }
+        Created::ReplacedInvalid => tracing::warn!(
+            target: "radicle_artifact_node",
+            "iroh.key was invalid; created a new Endpoint Key {id}; {HINT}"
+        ),
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

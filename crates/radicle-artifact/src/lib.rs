@@ -2471,10 +2471,9 @@ mod test {
             .unwrap();
 
         // Both Alice and Bob add the same endpoint URL.
-        let iroh_url = radicle_artifact_core::keys::EndpointId::try_from(&Did::from(
-            alice.signer.public_key(),
-        ))
-        .unwrap()
+        let iroh_url = radicle_artifact_core::keys::EndpointId::from(
+            iroh_base::SecretKey::from_bytes(&[5u8; 32]).public(),
+        )
         .to_url();
         release
             .add_location(cid, iroh_url.clone(), &alice.signer)
@@ -3234,8 +3233,9 @@ mod test {
         let mut release = releases.create(oid, None, &alice.signer).unwrap();
 
         let alice_did = Did::from(alice.signer.public_key());
-        // Our own radiroh:// endpoint URL, derived from our DID.
-        let endpoint_url = EndpointId::try_from(&alice_did).unwrap().to_url();
+        // Our node's EndpointId, from its own Endpoint Key.
+        let endpoint = EndpointId::from(iroh_base::SecretKey::from_bytes(&[5u8; 32]).public());
+        let endpoint_url = endpoint.to_url();
 
         let seeded = test_cid(1);
         let unseeded = test_cid(2);
@@ -3260,7 +3260,8 @@ mod test {
             scope: Scope::All,
             include_redacted: false,
         };
-        let shown = display::Release::new(id, &release, &aliases, filters, None, None);
+        let shown = display::Release::new(id, &release, &aliases, filters, None, None)
+            .with_endpoint(Some(endpoint));
         let out = shown.pretty(display::Style::plain(false));
         // The seedling appears once: for the artifact we provide.
         assert_eq!(out.matches('🌱').count(), 1);
@@ -3274,8 +3275,14 @@ mod test {
             ..filters
         };
         let anon_out = display::Release::new(id, &release, &aliases, anon, None, None)
+            .with_endpoint(Some(endpoint))
             .pretty(display::Style::plain(false));
         assert!(!anon_out.contains('🌱'));
+
+        // Without a local EndpointId nothing is marked as seeded.
+        let no_key_out = display::Release::new(id, &release, &aliases, filters, None, None)
+            .pretty(display::Style::plain(false));
+        assert!(!no_key_out.contains('🌱'));
     }
 
     /// A migrated in-memory cache for tests.

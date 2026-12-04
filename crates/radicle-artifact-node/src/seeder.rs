@@ -78,9 +78,8 @@ pub struct Seeder {
 /// `BlobsProtocol` router. Anything previously tagged in the store is
 /// reachable the moment this returns.
 ///
-/// The caller supplies the iroh `SecretKey` — typically derived from the
-/// user's radicle keystore via [`radicle_artifact_core::keys::radicle_secret_to_iroh`]. This
-/// module never reads the keystore directly.
+/// The caller supplies the iroh `SecretKey`: the node's Endpoint Key,
+/// from [`radicle_artifact_core::keys::load_or_create_endpoint_key`].
 pub async fn bootstrap(home: &Path, secret: iroh::SecretKey) -> Result<Seeder, Error> {
     let dir = home.join(ARTIFACTS_DIR);
     std::fs::create_dir_all(&dir).map_err(Error::Io)?;

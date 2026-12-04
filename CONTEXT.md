@@ -64,8 +64,8 @@ Record, with a reason, that an Artifact should not be used. Anyone can redact, b
 _Avoid_: hide, delete (`delete` removes your ref to a whole Release), revoke.
 
 **Reconcile** (verb):
-Compare the node's Seeded Tags with the `radiroh://` Locations under your DID, add missing Locations, and report Orphaned Locations, Stale Endpoints and Dangling Tags. Removes a Location only when asked (`--remove-orphaned`, `--prune`).
-_Avoid_: sync, repair.
+Compare the node's Seeded Tags with the `radiroh://` Locations under your DID, add missing Locations, and report Orphaned Locations, Stale Endpoints and Dangling Tags. Removes a Location only when asked (`--remove-orphaned`, `--prune`), and in a terminal shows its plan and asks first. Announces each repo it changes. Replacing stale Locations after a new Endpoint Key is Reconcile with `--prune`, not a separate act.
+_Avoid_: sync, repair, migrate, move (Locations).
 
 **Watch** (verb):
 Run a process that Seeds every trusted Artifact as peers register it — the only place in this project where network discovery happens, which is why Locate must not be called "discover". Scoped to the repositories the radicle node seeds, and to Artifacts that pass Verify's trust rules. It composes Fetch, Seed and Add: `rad-artifact watch`.
@@ -107,8 +107,12 @@ A named, content-addressed file (a *blob*) or folder (a *collection*) within a R
 The [BLAKE3] content identifier of an Artifact's bytes.
 
 **EndpointId**:
-The iroh network identity of a Seeder, derived from the radicle node's Ed25519 secret and encoded as lowercase base32. A `radiroh://{endpoint_id}` Location points peers at it for peer-to-peer fetch. See [docs/uri-scheme.md][uri-scheme].
+The iroh network identity of a Seeder: the public key of its Endpoint Key, encoded as lowercase base32. A `radiroh://{endpoint_id}` Location points peers at it for peer-to-peer fetch. See [docs/uri-scheme.md][uri-scheme].
 _Avoid_: address, host; "provider endpoint" is iroh-blobs' internal phrasing.
+
+**Endpoint Key**:
+The seeding node's own iroh secret key. It is not the DID key: the node creates it on first start and keeps it on disk. Its public key is the node's EndpointId. A new Endpoint Key turns every `radiroh://` Location under your DID into a Stale Endpoint until Reconcile replaces them.
+_Avoid_: node key, iroh key.
 
 **Location**:
 A URL under a contributor's DID asserting where an Artifact can be fetched. A `radiroh://{endpoint_id}` URL names a Seeder's EndpointId for peer-to-peer fetch; other schemes (e.g. `https://`) point at plain HTTP. _Added_ and _removed_ (`location add`/`remove`, `add_location`/`remove_location`).
@@ -127,7 +131,7 @@ A Location under our own DID, naming our current EndpointId, for a CID the node 
 _Avoid_: stale location (that's a Stale Endpoint).
 
 **Stale Endpoint**:
-A `radiroh://` Location under our own DID that names a previous or undecodable EndpointId. Reconcile reports it.
+A `radiroh://` Location under our own DID that names a previous or undecodable EndpointId. The common case: a Location written when the node used the DID key, before it had its own Endpoint Key. Reconcile reports it, and removes it with `--prune`.
 
 ## Relationships
 
