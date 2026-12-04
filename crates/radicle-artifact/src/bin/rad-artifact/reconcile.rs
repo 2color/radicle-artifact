@@ -284,6 +284,7 @@ struct ReconcileCtx<'a> {
 pub fn run(
     cli: Cli,
     repo_override: Option<RepoId>,
+    no_announce: bool,
     no_input: bool,
     profile: &Profile,
 ) -> Result<Totals, Error> {
@@ -400,7 +401,15 @@ pub fn run(
             continue;
         }
         match apply_one(*rid, plan, profile, &signer) {
-            Ok(written) => done += written,
+            Ok(written) => {
+                // Announce so peers see the new Locations without a manual sync.
+                if !written.is_empty() && !no_announce {
+                    if let Err(e) = crate::announce(profile, *rid) {
+                        eprintln!("warning: failed to announce {rid}: {e}");
+                    }
+                }
+                done += written;
+            }
             Err(e) if cli.all_repos => {
                 failed += 1;
                 eprintln!("warning: skipping {rid}: {e}");
