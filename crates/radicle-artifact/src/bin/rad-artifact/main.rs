@@ -217,7 +217,9 @@ fn run(args: Args) -> Result<(), RadArtifactError> {
             Command::Unseed(cmd) => {
                 run_unseed(cmd, repo, no_announce, no_input, &profile).map_err(Into::into)
             }
-            Command::Reconcile(cmd) => reconcile::run(cmd, repo, &profile).map_err(Into::into),
+            Command::Reconcile(cmd) => reconcile::run(cmd, repo, no_input, &profile)
+                .map(|_| ())
+                .map_err(Into::into),
             Command::Locate(cmd) => run_locate(cmd, &profile).map_err(Into::into),
             Command::Watch(cmd) => watch::run(cmd, no_announce, &profile).map_err(Into::into),
             _ => unreachable!(),

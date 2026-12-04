@@ -19,6 +19,7 @@
 //!   bulk by `--prune`.
 
 use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::time::Duration;
 
 use clap::Parser;
@@ -60,6 +61,9 @@ pub struct Cli {
         conflicts_with = "remove_orphaned"
     )]
     pub prune: bool,
+    /// Report the changes, and write nothing to the COB.
+    #[clap(long)]
+    pub dry_run: bool,
 }
 
 /// Reconcile failures.
@@ -82,6 +86,9 @@ pub enum Error {
         /// Underlying storage error.
         err: String,
     },
+    /// The confirmation prompt failed or was cancelled.
+    #[error("prompt failed: {0}")]
+    Prompt(String),
 }
 
 /// One row per affected location, used both for per-action logging and
@@ -102,13 +109,61 @@ struct DanglingRow {
     cid: Cid,
 }
 
+/// Why reconcile removes a Location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoveKind {
+    OrphanedSelf,
+    StaleEndpoint,
+}
+
+impl RemoveKind {
+    fn label(self) -> &'static str {
+        match self {
+            RemoveKind::OrphanedSelf => "orphaned-self",
+            RemoveKind::StaleEndpoint => "stale-endpoint",
+        }
+    }
+}
+
+/// What reconcile will do in one repo, decided before any write.
 #[derive(Default, Debug)]
-struct RepoReport {
-    added: u32,
-    removed: u32,
+struct RepoPlan {
+    adds: Vec<(radicle_artifact::ReleaseId, Cid, Url)>,
+    removes: Vec<(RemoveKind, radicle_artifact::ReleaseId, Cid, Url)>,
     orphaned_self_skipped: Vec<LocationRow>,
     stale_endpoint_skipped: Vec<LocationRow>,
     dangling: Vec<DanglingRow>,
+}
+
+impl RepoPlan {
+    fn totals(&self) -> Totals {
+        Totals {
+            added: self.adds.len() as u32,
+            removed: self.removes.len() as u32,
+        }
+    }
+}
+
+/// Locations reconcile added and removed (or would, in a plan).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// Locations added.
+    pub added: u32,
+    /// Locations removed.
+    pub removed: u32,
+}
+
+impl Totals {
+    fn is_empty(self) -> bool {
+        self.added == 0 && self.removed == 0
+    }
+}
+
+impl std::ops::AddAssign for Totals {
+    fn add_assign(&mut self, o: Self) {
+        self.added += o.added;
+        self.removed += o.removed;
+    }
 }
 
 /// One endpoint URL under our DID, flattened out of the release/artifact
@@ -211,8 +266,8 @@ fn find_missing(
     scan
 }
 
-/// Carries everything `reconcile_one` needs to inspect a single repo
-/// and apply the chosen removal policy.
+/// Carries everything `plan_one` needs to inspect a single repo and
+/// apply the chosen removal policy.
 struct ReconcileCtx<'a> {
     client: &'a Client,
     endpoint_id: EndpointId,
@@ -222,7 +277,16 @@ struct ReconcileCtx<'a> {
 }
 
 /// Entry point for `rad-artifact reconcile`.
-pub fn run(cli: Cli, repo_override: Option<RepoId>, profile: &Profile) -> Result<(), Error> {
+///
+/// Plans every repo first, then writes. In a TTY without `no_input`, a
+/// plan that removes Locations is shown and must be confirmed. Adds need
+/// no confirmation. Returns the Locations written.
+pub fn run(
+    cli: Cli,
+    repo_override: Option<RepoId>,
+    no_input: bool,
+    profile: &Profile,
+) -> Result<Totals, Error> {
     // clap resolves `conflicts_with` against the subcommand's own
     // matches, so a global given before the subcommand escapes it.
     // Catch `--repo <RID> reconcile --all-repos` here instead.
@@ -262,30 +326,21 @@ pub fn run(cli: Cli, repo_override: Option<RepoId>, profile: &Profile) -> Result
         remove_orphaned: &remove_orphaned,
         prune: cli.prune,
     };
-    let mut total = RepoReport::default();
     let mut failed: usize = 0;
 
+    // Plan pass: read only.
+    let mut plans: Vec<(RepoId, RepoPlan)> = Vec::new();
     for rid in target_rids {
-        let report = profile
+        let plan = profile
             .storage
             .repository(rid)
             .map_err(|e| Error::Repository {
                 rid,
                 err: e.to_string(),
             })
-            .and_then(|repo| reconcile_one(rid, &repo, &ctx, profile));
-        match report {
-            Ok(report) => {
-                total.added += report.added;
-                total.removed += report.removed;
-                total
-                    .orphaned_self_skipped
-                    .extend(report.orphaned_self_skipped);
-                total
-                    .stale_endpoint_skipped
-                    .extend(report.stale_endpoint_skipped);
-                total.dangling.extend(report.dangling);
-            }
+            .and_then(|repo| plan_one(rid, &repo, &ctx, profile));
+        match plan {
+            Ok(plan) => plans.push((rid, plan)),
             // In a bulk run one broken repo (e.g. no releases COB) must
             // not block the rest; surface it and carry on. A single
             // explicit target still fails fast.
@@ -297,20 +352,84 @@ pub fn run(cli: Cli, repo_override: Option<RepoId>, profile: &Profile) -> Result
         }
     }
 
-    print_summary(&total);
+    let mut planned = Totals::default();
+    for (_, plan) in &plans {
+        planned += plan.totals();
+    }
+    let ask = !cli.dry_run && planned.removed > 0 && !no_input && std::io::stdin().is_terminal();
+
+    if planned.is_empty() {
+        print_left_in_place(&plans);
+        print_failed(failed);
+        return Ok(Totals::default());
+    }
+    if cli.dry_run || ask {
+        print_planned(&plans);
+        print_counts(planned, true);
+        print_left_in_place(&plans);
+    }
+    if cli.dry_run {
+        print_failed(failed);
+        return Ok(Totals::default());
+    }
+    if ask {
+        let yes = inquire::Confirm::new("Remove these Locations?")
+            .with_default(true)
+            .prompt()
+            .map_err(|e| Error::Prompt(e.to_string()))?;
+        if !yes {
+            // Adds need no confirmation: drop only the removals.
+            for (_, plan) in &mut plans {
+                plan.removes.clear();
+            }
+            if planned.added == 0 {
+                eprintln!("Reconcile: nothing written.");
+                print_failed(failed);
+                return Ok(Totals::default());
+            }
+        }
+    }
+
+    // Apply pass.
+    let signer = profile
+        .signer()
+        .map_err(|e| Error::Node(node::Error::Usage(format!("signer: {e}"))))?;
+    let mut done = Totals::default();
+    for (rid, plan) in &plans {
+        if plan.totals().is_empty() {
+            continue;
+        }
+        match apply_one(*rid, plan, profile, &signer) {
+            Ok(written) => done += written,
+            Err(e) if cli.all_repos => {
+                failed += 1;
+                eprintln!("warning: skipping {rid}: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    print_counts(done, false);
+    if !ask {
+        print_left_in_place(&plans);
+    }
+    print_failed(failed);
+    Ok(done)
+}
+
+fn print_failed(failed: usize) {
     if failed > 0 {
         eprintln!("{failed} repo(s) could not be reconciled (see warnings above)");
     }
-    Ok(())
 }
 
-fn reconcile_one(
+/// Read one repo and decide its writes. Writes nothing.
+fn plan_one(
     rid: RepoId,
     repo: &Repository,
     ctx: &ReconcileCtx<'_>,
     profile: &Profile,
-) -> Result<RepoReport, Error> {
-    let mut releases =
+) -> Result<RepoPlan, Error> {
+    let releases =
         open_releases(repo, profile).map_err(|e| Error::Node(node::Error::Usage(e.to_string())))?;
 
     // Ask the node what's tagged for this rid.
@@ -358,68 +477,48 @@ fn reconcile_one(
         }
     }
 
-    let Classified {
-        current_endpoint_have,
-        orphaned_self,
-        stale_endpoint,
-    } = classify_locations(ctx.endpoint_id, &seeded, our_locations);
-    let MissingScan { missing, dangling } =
-        find_missing(&seeded, &current_endpoint_have, &all_artifacts);
+    let classified = classify_locations(ctx.endpoint_id, &seeded, our_locations);
+    let scan = find_missing(&seeded, &classified.current_endpoint_have, &all_artifacts);
+    Ok(plan_ops(
+        rid,
+        ctx.endpoint_id,
+        ctx.prune,
+        ctx.remove_orphaned,
+        classified,
+        scan,
+    ))
+}
 
-    // Apply: additions are always auto; removals are gated.
-    let signer = profile
-        .signer()
-        .map_err(|e| Error::Node(node::Error::Usage(format!("signer: {e}"))))?;
-
-    // Dangling tags have no release to anchor a location to; report them
-    // so the user can reclaim the bytes with `rad-artifact unseed --cid <cid>`.
-    let mut report = RepoReport {
-        dangling: dangling
+/// Turn classified Locations into a plan. Adds are always planned;
+/// removals only when `prune` or `remove_orphaned` asks for them. The
+/// rest is reported as left in place.
+fn plan_ops(
+    rid: RepoId,
+    endpoint_id: EndpointId,
+    prune: bool,
+    remove_orphaned: &HashSet<Cid>,
+    classified: Classified,
+    scan: MissingScan,
+) -> RepoPlan {
+    let mut plan = RepoPlan {
+        // Dangling tags have no release to anchor a location to; report
+        // them so the user can reclaim the bytes with `unseed --cid`.
+        dangling: scan
+            .dangling
             .into_iter()
             .map(|cid| DanglingRow { rid, cid })
             .collect(),
         ..Default::default()
     };
-
-    for (release_id, cid) in missing {
-        // ctx.endpoint_id is already validated; build its canonical URL.
-        let url = ctx.endpoint_id.to_url();
-        let mut release_mut = releases
-            .get_mut(&release_id)
-            .map_err(|e| Error::Node(node::Error::Find(e)))?;
-        match release_mut.add_location(cid, url.clone(), &signer) {
-            Ok(_) => {
-                eprintln!("added: rid={rid} release={release_id} cid={cid} url={url}");
-                report.added += 1;
-            }
-            Err(err) => {
-                eprintln!(
-                    "warning: failed to add rid={rid} release={release_id} cid={cid} url={url}: {err}"
-                );
-            }
-        }
+    for (release_id, cid) in scan.missing {
+        plan.adds.push((release_id, cid, endpoint_id.to_url()));
     }
-
-    for (release_id, cid, url) in orphaned_self {
-        if ctx.prune || ctx.remove_orphaned.contains(&cid) {
-            let mut release_mut = releases
-                .get_mut(&release_id)
-                .map_err(|e| Error::Node(node::Error::Find(e)))?;
-            match release_mut.remove_location(cid, url.clone(), &signer) {
-                Ok(_) => {
-                    eprintln!(
-                        "removed orphaned-self: rid={rid} release={release_id} cid={cid} url={url}"
-                    );
-                    report.removed += 1;
-                }
-                Err(err) => eprintln!(
-                    "warning: failed to remove rid={rid} release={release_id} cid={cid} url={url}: {err}"
-                ),
-            }
+    for (release_id, cid, url) in classified.orphaned_self {
+        if prune || remove_orphaned.contains(&cid) {
+            plan.removes
+                .push((RemoveKind::OrphanedSelf, release_id, cid, url));
         } else {
-            // Skipped rows are surfaced once in the final summary
-            // instead of also being logged here.
-            report.orphaned_self_skipped.push(LocationRow {
+            plan.orphaned_self_skipped.push(LocationRow {
                 rid,
                 release_id,
                 cid,
@@ -427,25 +526,12 @@ fn reconcile_one(
             });
         }
     }
-
-    for (release_id, cid, url) in stale_endpoint {
-        if ctx.prune {
-            let mut release_mut = releases
-                .get_mut(&release_id)
-                .map_err(|e| Error::Node(node::Error::Find(e)))?;
-            match release_mut.remove_location(cid, url.clone(), &signer) {
-                Ok(_) => {
-                    eprintln!(
-                        "removed stale-endpoint: rid={rid} release={release_id} cid={cid} url={url}"
-                    );
-                    report.removed += 1;
-                }
-                Err(err) => eprintln!(
-                    "warning: failed to remove rid={rid} release={release_id} cid={cid} url={url}: {err}"
-                ),
-            }
+    for (release_id, cid, url) in classified.stale_endpoint {
+        if prune {
+            plan.removes
+                .push((RemoveKind::StaleEndpoint, release_id, cid, url));
         } else {
-            report.stale_endpoint_skipped.push(LocationRow {
+            plan.stale_endpoint_skipped.push(LocationRow {
                 rid,
                 release_id,
                 cid,
@@ -453,58 +539,140 @@ fn reconcile_one(
             });
         }
     }
-
-    Ok(report)
+    plan
 }
 
-fn print_summary(r: &RepoReport) {
-    if r.added == 0
-        && r.removed == 0
-        && r.orphaned_self_skipped.is_empty()
-        && r.stale_endpoint_skipped.is_empty()
-        && r.dangling.is_empty()
-    {
-        eprintln!("Reconcile: no drift.");
+/// Write one repo's planned adds and removes. A failed write prints a
+/// warning and does not count.
+fn apply_one(
+    rid: RepoId,
+    plan: &RepoPlan,
+    profile: &Profile,
+    signer: &impl radicle::crypto::Signer,
+) -> Result<Totals, Error> {
+    let repo = profile
+        .storage
+        .repository(rid)
+        .map_err(|e| Error::Repository {
+            rid,
+            err: e.to_string(),
+        })?;
+    let mut releases = open_releases(&repo, profile)
+        .map_err(|e| Error::Node(node::Error::Usage(e.to_string())))?;
+    let mut done = Totals::default();
+
+    for (release_id, cid, url) in &plan.adds {
+        let mut release_mut = releases
+            .get_mut(release_id)
+            .map_err(|e| Error::Node(node::Error::Find(e)))?;
+        match release_mut.add_location(*cid, url.clone(), signer) {
+            Ok(_) => {
+                eprintln!("added: rid={rid} release={release_id} cid={cid} url={url}");
+                done.added += 1;
+            }
+            Err(err) => eprintln!(
+                "warning: failed to add rid={rid} release={release_id} cid={cid} url={url}: {err}"
+            ),
+        }
+    }
+    for (kind, release_id, cid, url) in &plan.removes {
+        let mut release_mut = releases
+            .get_mut(release_id)
+            .map_err(|e| Error::Node(node::Error::Find(e)))?;
+        match release_mut.remove_location(*cid, url.clone(), signer) {
+            Ok(_) => {
+                eprintln!(
+                    "removed {}: rid={rid} release={release_id} cid={cid} url={url}",
+                    kind.label()
+                );
+                done.removed += 1;
+            }
+            Err(err) => eprintln!(
+                "warning: failed to remove rid={rid} release={release_id} cid={cid} url={url}: {err}"
+            ),
+        }
+    }
+    Ok(done)
+}
+
+/// Print every planned write as a `would add` / `would remove` row.
+fn print_planned(plans: &[(RepoId, RepoPlan)]) {
+    for (rid, plan) in plans {
+        for (release_id, cid, url) in &plan.adds {
+            eprintln!("would add: rid={rid} release={release_id} cid={cid} url={url}");
+        }
+        for (kind, release_id, cid, url) in &plan.removes {
+            eprintln!(
+                "would remove {}: rid={rid} release={release_id} cid={cid} url={url}",
+                kind.label()
+            );
+        }
+    }
+}
+
+fn print_counts(t: Totals, would: bool) {
+    let (added, removed) = if would {
+        ("would add", "would remove")
+    } else {
+        ("added", "removed")
+    };
+    if t.added > 0 {
+        eprintln!("Reconcile: {added} {} missing location(s)", t.added);
+    }
+    if t.removed > 0 {
+        eprintln!("Reconcile: {removed} {} stale location(s)", t.removed);
+    }
+}
+
+/// Report what reconcile leaves alone: skipped removals and dangling
+/// tags. Prints "no drift" when there is nothing at all.
+fn print_left_in_place(plans: &[(RepoId, RepoPlan)]) {
+    let orphaned: Vec<&LocationRow> = plans
+        .iter()
+        .flat_map(|(_, p)| &p.orphaned_self_skipped)
+        .collect();
+    let stale: Vec<&LocationRow> = plans
+        .iter()
+        .flat_map(|(_, p)| &p.stale_endpoint_skipped)
+        .collect();
+    let dangling: Vec<&DanglingRow> = plans.iter().flat_map(|(_, p)| &p.dangling).collect();
+    let writes = plans.iter().any(|(_, p)| !p.totals().is_empty());
+    if !writes && orphaned.is_empty() && stale.is_empty() && dangling.is_empty() {
+        eprintln!("Reconcile: no drift between COB and store.");
         return;
     }
-    if r.added > 0 {
-        eprintln!("Reconcile: added {} missing location(s)", r.added);
-    }
-    if r.removed > 0 {
-        eprintln!("Reconcile: removed {} stale location(s)", r.removed);
-    }
-    if !r.orphaned_self_skipped.is_empty() {
+    if !orphaned.is_empty() {
         eprintln!();
         eprintln!(
             "Reconcile: {} orphaned-self location(s) left in place — pass --remove-orphaned <CID> (or --prune for all) to remove:",
-            r.orphaned_self_skipped.len()
+            orphaned.len()
         );
-        print_grouped_by_rid(&r.orphaned_self_skipped);
+        print_grouped_by_rid(&orphaned);
     }
-    if !r.stale_endpoint_skipped.is_empty() {
+    if !stale.is_empty() {
         eprintln!();
         eprintln!(
             "Reconcile: {} stale-endpoint location(s) left in place — pass --prune to remove (also covers orphaned-self):",
-            r.stale_endpoint_skipped.len()
+            stale.len()
         );
-        print_grouped_by_rid(&r.stale_endpoint_skipped);
+        print_grouped_by_rid(&stale);
     }
-    if !r.dangling.is_empty() {
+    if !dangling.is_empty() {
         eprintln!();
         eprintln!(
             "Reconcile: {} dangling tag(s) — seeded but no release references them; run `rad-artifact unseed --cid <cid>` to reclaim:",
-            r.dangling.len()
+            dangling.len()
         );
-        print_dangling_by_rid(&r.dangling);
+        print_dangling_by_rid(&dangling);
     }
 }
 
 /// Print dangling tags grouped by RID, each CID on its own indented line.
-fn print_dangling_by_rid(rows: &[DanglingRow]) {
+fn print_dangling_by_rid(rows: &[&DanglingRow]) {
     use std::collections::BTreeMap;
     let mut by_rid: BTreeMap<String, Vec<&DanglingRow>> = BTreeMap::new();
     for row in rows {
-        by_rid.entry(row.rid.to_string()).or_default().push(row);
+        by_rid.entry(row.rid.to_string()).or_default().push(*row);
     }
     for (rid, items) in &by_rid {
         eprintln!("  {rid}");
@@ -516,11 +684,11 @@ fn print_dangling_by_rid(rows: &[DanglingRow]) {
 
 /// Print skipped locations grouped by RID, then release, with each CID
 /// and URL on its own indented line.
-fn print_grouped_by_rid(rows: &[LocationRow]) {
+fn print_grouped_by_rid(rows: &[&LocationRow]) {
     use std::collections::BTreeMap;
     let mut by_rid: BTreeMap<String, Vec<&LocationRow>> = BTreeMap::new();
     for row in rows {
-        by_rid.entry(row.rid.to_string()).or_default().push(row);
+        by_rid.entry(row.rid.to_string()).or_default().push(*row);
     }
     for (rid, items) in &by_rid {
         eprintln!("  {rid}");
@@ -543,7 +711,9 @@ mod tests {
     use radicle_artifact_core::keys::EndpointId;
     use url::Url;
 
-    use super::{classify_locations, find_missing, OurLocation, ReleaseArtifact};
+    use super::{
+        classify_locations, find_missing, plan_ops, OurLocation, ReleaseArtifact, RemoveKind,
+    };
 
     // `find_missing` returns `MissingScan { missing, dangling }`.
 
@@ -854,5 +1024,80 @@ mod tests {
         let scan = find_missing(&seeded, &have, &artifacts);
         assert_eq!(scan.missing, vec![(release, anchored)]);
         assert_eq!(scan.dangling, vec![orphan]);
+    }
+
+    // --- plan_ops -----------------------------------------------------------
+
+    /// One seeded CID with a Location on an old endpoint, plus one
+    /// orphaned current-endpoint Location: the state after a key change.
+    fn after_key_change() -> (EndpointId, super::Classified, super::MissingScan, Cid, Cid) {
+        let ours = test_endpoint(1);
+        let old = test_endpoint(2);
+        let seeded_cid = test_cid(1);
+        let orphan_cid = test_cid(2);
+        let release = test_release(1);
+        let seeded: HashSet<Cid> = [seeded_cid].into_iter().collect();
+        let classified = classify_locations(
+            ours,
+            &seeded,
+            [
+                OurLocation {
+                    release_id: release,
+                    cid: seeded_cid,
+                    url: old.to_url(),
+                },
+                OurLocation {
+                    release_id: release,
+                    cid: orphan_cid,
+                    url: ours.to_url(),
+                },
+            ],
+        );
+        let artifacts = vec![ReleaseArtifact {
+            release_id: release,
+            timestamp: 1,
+            cid: seeded_cid,
+        }];
+        let scan = find_missing(&seeded, &classified.current_endpoint_have, &artifacts);
+        (ours, classified, scan, seeded_cid, orphan_cid)
+    }
+
+    fn rid() -> radicle::identity::RepoId {
+        "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5".parse().unwrap()
+    }
+
+    #[test]
+    fn plan_without_prune_adds_and_keeps_removals() {
+        let (ours, classified, scan, seeded_cid, _) = after_key_change();
+        let plan = plan_ops(rid(), ours, false, &HashSet::new(), classified, scan);
+        assert_eq!(plan.adds.len(), 1);
+        assert_eq!(plan.adds[0].1, seeded_cid);
+        assert_eq!(plan.adds[0].2, ours.to_url());
+        assert!(plan.removes.is_empty());
+        assert_eq!(plan.orphaned_self_skipped.len(), 1);
+        assert_eq!(plan.stale_endpoint_skipped.len(), 1);
+    }
+
+    #[test]
+    fn plan_with_prune_removes_stale_and_orphaned() {
+        let (ours, classified, scan, _, _) = after_key_change();
+        let plan = plan_ops(rid(), ours, true, &HashSet::new(), classified, scan);
+        assert_eq!(plan.adds.len(), 1);
+        let kinds: Vec<RemoveKind> = plan.removes.iter().map(|r| r.0).collect();
+        assert!(kinds.contains(&RemoveKind::OrphanedSelf));
+        assert!(kinds.contains(&RemoveKind::StaleEndpoint));
+        assert!(plan.orphaned_self_skipped.is_empty());
+        assert!(plan.stale_endpoint_skipped.is_empty());
+    }
+
+    #[test]
+    fn plan_remove_orphaned_targets_one_cid() {
+        let (ours, classified, scan, _, orphan_cid) = after_key_change();
+        let only: HashSet<Cid> = [orphan_cid].into_iter().collect();
+        let plan = plan_ops(rid(), ours, false, &only, classified, scan);
+        assert_eq!(plan.removes.len(), 1);
+        assert_eq!(plan.removes[0].0, RemoveKind::OrphanedSelf);
+        // Stale endpoints need --prune.
+        assert_eq!(plan.stale_endpoint_skipped.len(), 1);
     }
 }

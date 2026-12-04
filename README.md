@@ -223,7 +223,7 @@ rad-artifact watch [RID...] [--budget <SIZE>] [--sweep <SECS>] [--dry-run]  # se
 ### Reconciling
 
 ```
-rad-artifact reconcile [--all-repos] [--remove-orphaned <CID>] [--prune]  # fix COB drift
+rad-artifact reconcile [--all-repos] [--dry-run] [--remove-orphaned <CID>] [--prune]  # fix COB drift
 ```
 
 ## Seeding via the local node
@@ -246,7 +246,7 @@ Log verbosity is controlled via `RUST_LOG`, which covers both this crate and iro
 
 The node never writes COB ops — every signed location write (`add_location`, `remove_location`) happens client-side. The daemon's identity (the iroh endpoint id) comes from its own Endpoint Key in `~/.radicle/artifacts/iroh.key`, not from your DID key. The node creates the key on first start, so `node start` never asks for a passphrase. If you upgrade from a version that used the DID key, your old `radiroh://` Locations name the old endpoint: run `rad-artifact reconcile --all-repos --prune` to replace them.
 
-`rad-artifact reconcile` compares the node's seeded set to the COB locations under your DID. It auto-adds missing `radiroh://{endpoint_id}` URLs for artifacts you're seeding, and flags drift in the other direction (URLs you left behind, stale endpoint ids) without auto-removing — pass `--remove-orphaned <CID>` or `--prune` explicitly when you want it gone. It also reports **dangling tags** — CIDs the node is seeding that no release references at all (so no location can anchor to them); reclaim them with `rad-artifact unseed --cid <CID>`.
+`rad-artifact reconcile` compares the node's seeded set to the COB locations under your DID. It auto-adds missing `radiroh://{endpoint_id}` URLs for artifacts you're seeding, and flags drift in the other direction (URLs you left behind, stale endpoint ids) without auto-removing — pass `--remove-orphaned <CID>` or `--prune` explicitly when you want it gone. It also reports **dangling tags** — CIDs the node is seeding that no release references at all (so no location can anchor to them); reclaim them with `rad-artifact unseed --cid <CID>`. Pass `--dry-run` to see the changes first. In a terminal, reconcile shows its plan and asks before it removes Locations; adds need no confirmation. `--no-input` writes without asking.
 
 ## Watching for new artifacts
 
