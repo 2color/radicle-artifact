@@ -3524,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "radicle-artifact"
-version = "0.23.3"
+version = "0.24.0"
 dependencies = [
  "blake3",
  "cid",
@@ -3547,7 +3547,7 @@ dependencies = [
 
 [[package]]
 name = "radicle-artifact-client"
-version = "0.23.3"
+version = "0.24.0"
 dependencies = [
  "cid",
  "radicle",
@@ -3561,7 +3561,7 @@ dependencies = [
 
 [[package]]
 name = "radicle-artifact-core"
-version = "0.23.3"
+version = "0.24.0"
 dependencies = [
  "blake3",
  "cid",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "radicle-artifact-node"
-version = "0.23.3"
+version = "0.24.0"
 dependencies = [
  "blake3",
  "bytes",
