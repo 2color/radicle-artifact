@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### radicle-artifact-node has its own Endpoint Key
+
+Heartwood 2.0 will also use iroh for networking. To stay compatible, radicle-artifact-node no longer uses your Radicle key for the iroh endpoint. It now keeps its own Endpoint Key in `~/.radicle/artifacts/iroh.key` and creates the key on first start.
+
+After you upgrade, your old `radiroh://` Locations name the old endpoint in the COB. If you run `rad-artifact node start` in a terminal, it sees the new key and runs `rad-artifact reconcile --all-repos --prune` to migrate the Artifact COB to the new endpoint. It shows the plan and asks before it removes Locations. In all other cases, such as `--foreground`, `--no-input` or a service that runs `rad-artifact-node`, run that command yourself after the first start.
+
+Bare `radiroh://` URLs (no EndpointId) are now stale. `reconcile` adds the full URL, with the EndpointId, and `--prune` removes the bare one.
+
+### Faster, fresher artifact cache
+
+The Artifact COB cache (`artifacts.db`) now indexes artifact Locations by CID. `Index::cached_locations_by_cid` finds a CID across all repos with one query. It does not walk storage. Without a cache, the call fails with `NoCache`.
+
+The new `discovery::refresher::Refresher` updates the cache when node events arrive.
+
+`watch` now reads node events on a separate thread. Before, a long fetch could stall the stream, and the node then dropped the subscriber.
+
+### Security fixes
+
+This release bumps iroh to 1.6.0 for relay and noq fixes. It also bumps
+curve25519-dalek (RUSTSEC-2026-0620), tokio (RUSTSEC-2026-0386) and
+libz-sys (RUSTSEC-2026-0418).
+
+### Added
+
+* `49b9500` add cache-only CID lookup and sweep *<daniel@norman.life>*
+* `0a593a3` keep artifact cache fresh from node events *<daniel@norman.life>*
+* `1385fd7` rename --remove-orphaned-self to --prune *<daniel@norman.life>*
+* `6b60c0e` stop reading bare radiroh:// URLs [**breaking**] *<daniel@norman.life>*
+* `6b58bb3` give the node its own Endpoint Key [**breaking**] *<daniel@norman.life>*
+* `f176907` plan reconcile and ask before removals *<daniel@norman.life>*
+* `50f730f` announce after reconcile writes *<daniel@norman.life>*
+* `279803a` run reconcile from node start after a key change *<daniel@norman.life>*
+
+### Changed
+
+* `eab9911` ignore RUSTSEC-2026-0387 in audit *<daniel@norman.life>*
+* `4e12272` update deps *<daniel@norman.life>*
+* `7196543` **deps:** update rust crate blake3 to v1.8.9 *<renovate@radicle.garden>*
+* `3bc4f9a` **deps:** update rust crate cid to v0.11.4 *<renovate@radicle.garden>*
+* `46cbad5` **audit:** ignore RUSTSEC-2026-0620 for 4.x *<daniel@norman.life>*
+* `69d6d3d` **deps:** bump iroh to 1.6.0 *<daniel@norman.life>*
+* `f1e0cda` index cache for CID and heads lookups *<daniel@norman.life>*
+* `d8b2ab5` skip write lock when cache is migrated *<daniel@norman.life>*
+* `7a3d61a` **deps:** update rust crate ureq to v3.5.2 *<renovate@radicle.garden>*
+* `0316462` **deps:** update rust crate serde_json to v1.0.157 *<renovate@radicle.garden>*
+
+### Fixed
+
+* `979ad26` bump libz-sys and tokio *<daniel@norman.life>*
+* `fab3995` adapt to iroh-blobs 0.105 API *<daniel@norman.life>*
+* `2507f16` **deps:** bump curve25519-dalek to 5.1.0 *<daniel@norman.life>*
+* `8e0de7f` keep reading node events while watch seeds *<daniel@norman.life>*
+
+### Docs
+
+* `1e57cc9` fix stale run_stats doc comment *<daniel@norman.life>*
+
 ## [0.23.3] - 2026-10-23
 
 ### Fixed
